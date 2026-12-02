@@ -4,7 +4,7 @@
 // @homepage     https://github.com/hypn4/chatgpt-checker-next
 // @author       zetaloop, hypn4 (한국어 현지화)
 // @icon         data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+PHBhdGggZmlsbD0iIzJjM2U1MCIgZD0iTTMyIDJDMTUuNDMyIDIgMiAxNS40MzIgMiAzMnMxMy40MzIgMzAgMzAgMzAgMzAtMTMuNDMyIDMwLTMwUzQ4LjU2OCAyIDMyIDJ6bTAgNTRjLTEzLjIzMyAwLTI0LTEwLjc2Ny0yNC0yNFMxOC43NjcgOCAzMiA4czI0IDEwLjc2NyAyNCAyNFM0NS4yMzMgNTYgMzIgNTZ6Ii8+PHBhdGggZmlsbD0iIzNkYzJmZiIgZD0iTTMyIDEyYy0xMS4wNDYgMC0yMCA4Ljk1NC0yMCAyMHM4Ljk1NCAyMCAyMCAyMCAyMC04Ljk1NCAyMC0yMFM0My4wNDYgMTIgMzIgMTJ6bTAgMzZjLTguODM3IDAtMTYtNy4xNjMtMTYtMTZzNy4xNjMtMTYgMTYtMTYgMTYgNy4xNjMgMTYgMTZTNDAuODM3IDQ4IDMyIDQ4eiIvPjxwYXRoIGZpbGw9IiMwMGZmN2YiIGQ9Ik0zMiAyMGMtNi42MjcgMC0xMiA1LjM3My0xMiAxMnM1LjM3MyAxMiAxMiAxMiAxMi01LjM3MyAxMi0xMlMzOC42MjcgMjAgMzIgMjB6bTAgMjBjLTQuNDE4IDAtOC0zLjU4Mi04LThzMy41ODItOCA4LTggOCAzLjU4MiA4IDgtMy41ODIgOC04IDh6Ii8+PGNpcmNsZSBmaWxsPSIjZmZmIiBjeD0iMzIiIGN5PSIzMiIgcj0iNCIvPjwvc3ZnPg==
-// @version      5.7.3.0
+// @version      5.7.3.1
 // @description  ChatGPT와 Codex의 계정, 사용량 및 서비스 정보를 확인합니다.
 // @match        *://chatgpt.com/*
 // @grant        GM_addElement
@@ -210,9 +210,9 @@
                     for (const key of Object.keys(modules)) candidates.add(key);
                 }
                 const page = getChatgptPage(router?.state.location.pathname);
-                if (sidebar?.promise) loading.push("侧栏导航");
+                if (sidebar?.promise) loading.push("사이드바 탐색");
                 if (sidebar?.error) errors.push(sidebar.error);
-                if (!sidebar) pending.push("侧栏导航");
+                if (!sidebar) pending.push("사이드바 탐색");
                 for (const entry of entries) {
                     const inSidebar = entry.page === "sidebar";
                     if (
@@ -262,7 +262,7 @@
                         schedule();
                     },
                     (error) => {
-                        sidebar = { error: `侧栏导航加载失败：${error}` };
+                        sidebar = { error: `사이드바 탐색을 불러오지 못했습니다: ${error}` };
                         schedule();
                     },
                 );
@@ -2610,7 +2610,7 @@
 
         const sidebarImport = /\(await ([^;]*?)\)\.SidebarElectronNavigation/;
         module(
-            "侧栏加载入口",
+            "사이드바 로딩 진입점",
             (source) =>
                 source.includes(").SidebarElectronNavigation") &&
                 sidebarImport.test(source),
@@ -3029,7 +3029,7 @@
             (messages) => {
                 const walk = declared(
                     messages,
-                    "会话消息遍历",
+                    "대화 메시지 순회",
                     (source) =>
                         source.includes(".current_node") &&
                         source.includes(".mapping"),
