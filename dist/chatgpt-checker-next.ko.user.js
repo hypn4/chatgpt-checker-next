@@ -4,7 +4,7 @@
 // @homepage     https://github.com/hypn4/chatgpt-checker-next
 // @author       zetaloop, hypn4 (한국어 현지화)
 // @icon         data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+PHBhdGggZmlsbD0iIzJjM2U1MCIgZD0iTTMyIDJDMTUuNDMyIDIgMiAxNS40MzIgMiAzMnMxMy40MzIgMzAgMzAgMzAgMzAtMTMuNDMyIDMwLTMwUzQ4LjU2OCAyIDMyIDJ6bTAgNTRjLTEzLjIzMyAwLTI0LTEwLjc2Ny0yNC0yNFMxOC43NjcgOCAzMiA4czI0IDEwLjc2NyAyNCAyNFM0NS4yMzMgNTYgMzIgNTZ6Ii8+PHBhdGggZmlsbD0iIzNkYzJmZiIgZD0iTTMyIDEyYy0xMS4wNDYgMC0yMCA4Ljk1NC0yMCAyMHM4Ljk1NCAyMCAyMCAyMCAyMC04Ljk1NCAyMC0yMFM0My4wNDYgMTIgMzIgMTJ6bTAgMzZjLTguODM3IDAtMTYtNy4xNjMtMTYtMTZzNy4xNjMtMTYgMTYtMTYgMTYgNy4xNjMgMTYgMTZTNDAuODM3IDQ4IDMyIDQ4eiIvPjxwYXRoIGZpbGw9IiMwMGZmN2YiIGQ9Ik0zMiAyMGMtNi42MjcgMC0xMiA1LjM3My0xMiAxMnM1LjM3MyAxMiAxMiAxMiAxMi01LjM3MyAxMi0xMlMzOC42MjcgMjAgMzIgMjB6bTAgMjBjLTQuNDE4IDAtOC0zLjU4Mi04LThzMy41ODItOCA4LTggOCAzLjU4MiA4IDgtMy41ODIgOC04IDh6Ii8+PGNpcmNsZSBmaWxsPSIjZmZmIiBjeD0iMzIiIGN5PSIzMiIgcj0iNCIvPjwvc3ZnPg==
-// @version      5.7.2.1
+// @version      5.7.3.1
 // @description  ChatGPT와 Codex의 계정, 사용량 및 서비스 정보를 확인합니다.
 // @match        *://chatgpt.com/*
 // @grant        GM_addElement
@@ -128,7 +128,6 @@
                 throw new Error("네이티브 모듈 로딩 인터페이스를 찾을 수 없음");
             const { patches, bindings } = createChatgptModulePatches();
             const entries = patches.concat(createChatgptModuleData());
-            installChatgptRuntimeBridge(require, bindings);
             const processed = new WeakMap();
             const bootstrap = new Set(Object.keys(require.m));
             const chunks = new Map();
@@ -138,6 +137,7 @@
             let initialRoutes,
                 router,
                 stopRouter,
+                sidebar,
                 scheduled = false;
             const url = (value) =>
                 new URL(value, pageWindow.location.href).href;
@@ -185,9 +185,9 @@
                         if (file) files.add(url(file));
                 }
                 const pending = ids.filter((id) => !routes.has(id));
-                const loading = [...loads.keys()].filter((file) =>
-                    files.has(file),
-                );
+                const loading = [...loads.keys()]
+                    .filter((file) => files.has(file))
+                    .map((file) => new URL(file).pathname);
                 const errors = [...loadErrors]
                     .filter(([file]) => files.has(file))
                     .map(([file, error]) => `${file} 로드 실패:${error}`);
@@ -210,13 +210,22 @@
                     for (const key of Object.keys(modules)) candidates.add(key);
                 }
                 const page = getChatgptPage(router?.state.location.pathname);
+                if (sidebar?.promise) loading.push("사이드바 탐색");
+                if (sidebar?.error) errors.push(sidebar.error);
+                if (!sidebar) pending.push("사이드바 탐색");
                 for (const entry of entries) {
-                    if (entry.page !== undefined && entry.page !== page)
+                    const inSidebar = entry.page === "sidebar";
+                    if (
+                        !inSidebar &&
+                        entry.page !== undefined &&
+                        entry.page !== page
+                    )
                         continue;
                     if (entry.error) errors.push(entry.error);
+                    else if (inSidebar && !sidebar?.ready) continue;
                     else if (
                         entry.id === undefined ||
-                        !candidates.has(entry.id)
+                        (!inSidebar && !candidates.has(entry.id))
                     )
                         errors.push(`${entry.label}일치하는 결과 0개`);
                     else if (!entry.ready) pending.push(entry.label);
@@ -244,6 +253,21 @@
                 scheduled = true;
                 queueMicrotask(publish);
             };
+            installChatgptRuntimeBridge(require, bindings, (promise) => {
+                sidebar = { promise };
+                schedule();
+                promise.then(
+                    () => {
+                        sidebar = { ready: true };
+                        schedule();
+                    },
+                    (error) => {
+                        sidebar = { error: `사이드바 탐색을 불러오지 못했습니다: ${error}` };
+                        schedule();
+                    },
+                );
+                return promise;
+            });
             const apply = (id, factory, source, matched) => {
                 const target = { id, source };
                 try {
@@ -444,7 +468,7 @@
         prototype.call = hook;
     }
 
-    function installChatgptRuntimeBridge(require, bindings) {
+    function installChatgptRuntimeBridge(require, bindings, sidebarLoad) {
         const { location } = pageWindow;
         const conversations = new Map();
         const dotControllers = new Map();
@@ -1037,6 +1061,7 @@
         }
         let AssistantInfo;
         const bridge = {
+            sidebarLoad,
             register(values) {
                 Object.assign(native, values);
                 if (values.Component) {
@@ -2482,6 +2507,13 @@
             },
         );
 
+        const reactModule = module(
+            "React 모듈",
+            (source) =>
+                source.includes(".useSyncExternalStore=") &&
+                source.includes(".createElement="),
+            (react) => append(react, `${api}.register(arguments[1]);`),
+        );
         module(
             "반응형 상태 모듈",
             (source) =>
@@ -2493,7 +2525,6 @@
                     "상태 스코프 인터페이스",
                     (source) =>
                         source.includes("getOwnValue") &&
-                        source.includes("useContext") &&
                         source.includes(".watch="),
                 );
                 bindings.useScope = [scopes.id, useScope.exportName];
@@ -2506,18 +2537,6 @@
                         source.includes("useLayoutEffect"),
                 );
                 bindings.useValue = [scopes.id, useValue.exportName];
-                const react = single(
-                    [
-                        ...useScope
-                            .toString()
-                            .matchAll(/\(0,([\w$]+)\.useContext\)/g),
-                    ],
-                    "React 모듈",
-                )[1];
-                append(
-                    scopes,
-                    `${api}.register({useMemo:${react}.useMemo,useRef:${react}.useRef,useState:${react}.useState,useLayoutEffect:${react}.useLayoutEffect,useEffect:${react}.useEffect,useCallback:${react}.useCallback,createElement:${react}.createElement,createContext:${react}.createContext,useContext:${react}.useContext,cloneElement:${react}.cloneElement,Fragment:${react}.Fragment,Component:${react}.Component,useSyncExternalStore:${react}.useSyncExternalStore});`,
-                );
                 wrap(scopes, useScope, `${api}.scope`);
             },
         );
@@ -2585,8 +2604,25 @@
                 );
                 wrap(navigation, item, `${api}.sidebarNav`);
             },
+            undefined,
+            reactModule,
         );
 
+        const sidebarImport = /\(await ([^;]*?)\)\.SidebarElectronNavigation/;
+        module(
+            "사이드바 로딩 진입점",
+            (source) =>
+                source.includes(").SidebarElectronNavigation") &&
+                sidebarImport.test(source),
+            (loader) => {
+                loader.source = loader.source.replace(
+                    sidebarImport,
+                    (_, promise) =>
+                        `(await ${api}.sidebarLoad(${promise})).SidebarElectronNavigation`,
+                );
+            },
+            "sidebar",
+        );
         module(
             "사이드바 행 컴포넌트 모듈",
             (source) =>
@@ -2598,6 +2634,8 @@
                 );
                 wrap(row, render, `${api}.sidebarRow`);
             },
+            "sidebar",
+            reactModule,
         );
 
         const sidebarButton = /let ([\w$]+)=[\w$]+=>\{let\{type:/;
@@ -2609,6 +2647,8 @@
                 const name = button.source.match(sidebarButton)[1];
                 append(button, `${name}=${api}.sidebarButton(${name});`);
             },
+            undefined,
+            reactModule,
         );
 
         module(
@@ -2670,6 +2710,7 @@
                         '"data-checker-next-href":$1.newTabPath??$1.href,$&',
                     );
                 },
+                "sidebar",
             );
         }
 
@@ -2687,6 +2728,7 @@
                     `"data-checker-next-href":"/",onClick:${start}`,
                 );
             },
+            "sidebar",
         );
 
         const projectRow = /projectId:([\w$]+),actions:[\w$]+/g;
@@ -2707,6 +2749,7 @@
                     `"data-checker-next-href":${api}.projectHref(${row[1]}),${row[0]}`,
                 );
             },
+            "sidebar",
         );
 
         module(
@@ -2984,14 +3027,18 @@
                 source.includes("is_visually_hidden_from_conversation") &&
                 source.includes(".search_model_queries"),
             (messages) => {
+                const walk = declared(
+                    messages,
+                    "대화 메시지 순회",
+                    (source) =>
+                        source.includes(".current_node") &&
+                        source.includes(".mapping"),
+                );
+                const fullBranch = new RegExp(
+                    `return ${RegExp.escape(walk)}\\([\\w$]+\\)`,
+                );
                 for (const [name, predicate] of [
-                    [
-                        "messages",
-                        (source) =>
-                            source.includes(".current_node") &&
-                            source.includes(".mapping") &&
-                            !source.includes(".author.role"),
-                    ],
+                    ["messages", (source) => fullBranch.test(source)],
                     [
                         "messageContent",
                         (source) =>
@@ -3249,7 +3296,7 @@
         );
 
         const conversationStore =
-            /\.set\([\w$.]+,([\w$]+)\.conversationId,\1\.conversationOrigin\)/;
+            /\.set\([\w$.]+,[\w$.]+,[\w$]+\.conversationOrigin\)/;
         module(
             "대화 스토어 모듈",
             (source) => conversationStore.test(source),
@@ -4244,7 +4291,7 @@
         if (chatgptModuleInjectionStarted) {
             if (loading.length)
                 description.push(
-                    `불러오는 중:\n${loading.map((file) => `• ${new URL(file).pathname}`).join("\n")}`,
+                    `불러오는 중:\n${loading.map((file) => `• ${file}`).join("\n")}`,
                 );
             if (pending.length)
                 description.push(
