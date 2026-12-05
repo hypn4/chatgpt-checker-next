@@ -4,7 +4,7 @@
 // @homepage     https://github.com/hypn4/chatgpt-checker-next
 // @author       zetaloop, hypn4 (한국어 현지화)
 // @icon         data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+PHBhdGggZmlsbD0iIzJjM2U1MCIgZD0iTTMyIDJDMTUuNDMyIDIgMiAxNS40MzIgMiAzMnMxMy40MzIgMzAgMzAgMzAgMzAtMTMuNDMyIDMwLTMwUzQ4LjU2OCAyIDMyIDJ6bTAgNTRjLTEzLjIzMyAwLTI0LTEwLjc2Ny0yNC0yNFMxOC43NjcgOCAzMiA4czI0IDEwLjc2NyAyNCAyNFM0NS4yMzMgNTYgMzIgNTZ6Ii8+PHBhdGggZmlsbD0iIzNkYzJmZiIgZD0iTTMyIDEyYy0xMS4wNDYgMC0yMCA4Ljk1NC0yMCAyMHM4Ljk1NCAyMCAyMCAyMCAyMC04Ljk1NCAyMC0yMFM0My4wNDYgMTIgMzIgMTJ6bTAgMzZjLTguODM3IDAtMTYtNy4xNjMtMTYtMTZzNy4xNjMtMTYgMTYtMTYgMTYgNy4xNjMgMTYgMTZTNDAuODM3IDQ4IDMyIDQ4eiIvPjxwYXRoIGZpbGw9IiMwMGZmN2YiIGQ9Ik0zMiAyMGMtNi42MjcgMC0xMiA1LjM3My0xMiAxMnM1LjM3MyAxMiAxMiAxMiAxMi01LjM3MyAxMi0xMlMzOC42MjcgMjAgMzIgMjB6bTAgMjBjLTQuNDE4IDAtOC0zLjU4Mi04LThzMy41ODItOCA4LTggOCAzLjU4MiA4IDgtMy41ODIgOC04IDh6Ii8+PGNpcmNsZSBmaWxsPSIjZmZmIiBjeD0iMzIiIGN5PSIzMiIgcj0iNCIvPjwvc3ZnPg==
-// @version      5.7.3.1
+// @version      5.7.4.0
 // @description  ChatGPT와 Codex의 계정, 사용량 및 서비스 정보를 확인합니다.
 // @match        *://chatgpt.com/*
 // @grant        GM_addElement
@@ -128,6 +128,7 @@
                 throw new Error("네이티브 모듈 로딩 인터페이스를 찾을 수 없음");
             const { patches, bindings } = createChatgptModulePatches();
             const entries = patches.concat(createChatgptModuleData());
+            installChatgptRuntimeBridge(require, bindings);
             const processed = new WeakMap();
             const bootstrap = new Set(Object.keys(require.m));
             const chunks = new Map();
@@ -137,7 +138,6 @@
             let initialRoutes,
                 router,
                 stopRouter,
-                sidebar,
                 scheduled = false;
             const url = (value) =>
                 new URL(value, pageWindow.location.href).href;
@@ -210,22 +210,13 @@
                     for (const key of Object.keys(modules)) candidates.add(key);
                 }
                 const page = getChatgptPage(router?.state.location.pathname);
-                if (sidebar?.promise) loading.push("사이드바 탐색");
-                if (sidebar?.error) errors.push(sidebar.error);
-                if (!sidebar) pending.push("사이드바 탐색");
                 for (const entry of entries) {
-                    const inSidebar = entry.page === "sidebar";
-                    if (
-                        !inSidebar &&
-                        entry.page !== undefined &&
-                        entry.page !== page
-                    )
+                    if (entry.page !== undefined && entry.page !== page)
                         continue;
                     if (entry.error) errors.push(entry.error);
-                    else if (inSidebar && !sidebar?.ready) continue;
                     else if (
                         entry.id === undefined ||
-                        (!inSidebar && !candidates.has(entry.id))
+                        !candidates.has(entry.id)
                     )
                         errors.push(`${entry.label}일치하는 결과 0개`);
                     else if (!entry.ready) pending.push(entry.label);
@@ -253,21 +244,6 @@
                 scheduled = true;
                 queueMicrotask(publish);
             };
-            installChatgptRuntimeBridge(require, bindings, (promise) => {
-                sidebar = { promise };
-                schedule();
-                promise.then(
-                    () => {
-                        sidebar = { ready: true };
-                        schedule();
-                    },
-                    (error) => {
-                        sidebar = { error: `사이드바 탐색을 불러오지 못했습니다: ${error}` };
-                        schedule();
-                    },
-                );
-                return promise;
-            });
             const apply = (id, factory, source, matched) => {
                 const target = { id, source };
                 try {
@@ -468,7 +444,7 @@
         prototype.call = hook;
     }
 
-    function installChatgptRuntimeBridge(require, bindings, sidebarLoad) {
+    function installChatgptRuntimeBridge(require, bindings) {
         const { location } = pageWindow;
         const conversations = new Map();
         const dotControllers = new Map();
@@ -904,7 +880,8 @@
                 return props["data-checker-next-href"];
             if (props.animatedIcon === "sidebar-new-chat") return "/";
             if (props.animatedIcon === "sidebar-projects") return "/projects";
-            const destination = props["data-sidebar-destination"];
+            const destination =
+                props.destinationId ?? props["data-sidebar-destination"];
             if (!destination) return;
             const prefix = "builtin:orbit:";
             if (destination.startsWith(prefix))
@@ -1061,7 +1038,6 @@
         }
         let AssistantInfo;
         const bridge = {
-            sidebarLoad,
             register(values) {
                 Object.assign(native, values);
                 if (values.Component) {
@@ -1573,13 +1549,13 @@
                 }
                 return function (props) {
                     const enabled = useNewTab();
-                    const result = fn(props);
-                    if (!enabled || !result || !props.messageId) return result;
-                    const id = appScope.get(
+                    const id = native.useValue(
                         native.serverId,
                         props.conversationId,
                     );
-                    if (!id) return result;
+                    const result = fn(props);
+                    if (!enabled || !result || !props.messageId || !id)
+                        return result;
                     const href = `/branch/${encodeURIComponent(id)}/${encodeURIComponent(props.messageId)}`;
                     return native.cloneElement(result, {
                         children: result.props.children.map((item) =>
@@ -2514,30 +2490,35 @@
                 source.includes(".createElement="),
             (react) => append(react, `${api}.register(arguments[1]);`),
         );
-        module(
-            "반응형 상태 모듈",
+        const readsScope = (source) =>
+            source.includes(".useMemo)") &&
+            source.includes(".chain=") &&
+            source.includes(".value=");
+        const scopeModule = module("状态作用域模块", readsScope, (scopes) => {
+            const useScope = exported(scopes, "상태 스코프 인터페이스", readsScope);
+            bindings.useScope = [scopes.id, useScope.exportName];
+            wrap(scopes, useScope, `${api}.scope`);
+        });
+        const subscriptionModule = module(
+            "状态订阅模块",
             (source) =>
-                source.includes("getOwnValue") &&
-                source.includes("createSubscriberStore"),
-            (scopes) => {
-                const useScope = exported(
-                    scopes,
-                    "상태 스코프 인터페이스",
+                source.includes(".createSubscriberStore(") &&
+                source.includes(".useSyncExternalStore)"),
+            (state) => {
+                const selector = declared(
+                    state,
+                    "状态订阅选项",
                     (source) =>
-                        source.includes("getOwnValue") &&
-                        source.includes(".watch="),
+                        source.includes(".cacheKey") &&
+                        source.includes(".enabled"),
                 );
-                bindings.useScope = [scopes.id, useScope.exportName];
-                const useValue = exported(
-                    scopes,
-                    "상태 구독 인터페이스",
-                    (source) =>
-                        source.includes("cacheKey") &&
-                        source.includes(".enabled") &&
-                        source.includes("useLayoutEffect"),
+                const options = new RegExp(
+                    `(?<![\\w$.])${RegExp.escape(selector)}\\([\\w$]+,[\\w$]+,[\\w$]+\\)`,
                 );
-                bindings.useValue = [scopes.id, useValue.exportName];
-                wrap(scopes, useScope, `${api}.scope`);
+                const useValue = exported(state, "상태 구독 인터페이스", (source) =>
+                    options.test(source),
+                );
+                bindings.useValue = [state.id, useValue.exportName];
             },
         );
 
@@ -2593,36 +2574,21 @@
             );
         }
 
+        const navItem = (source) =>
+            source.includes("excludeFromNavigation:") &&
+            source.includes('"data-sidebar-destination":') &&
+            source.includes("animatedIcon:");
         module(
             "사이드바 탐색 컴포넌트 모듈",
-            (source) =>
-                source.includes("sidebar.navItem.unread") &&
-                source.includes("excludeFromNavigation:"),
+            navItem,
             (navigation) => {
-                const item = exported(navigation, "사이드바 탐색 항목", (source) =>
-                    source.includes("sidebar.navItem.unread"),
-                );
+                const item = exported(navigation, "사이드바 탐색 항목", navItem);
                 wrap(navigation, item, `${api}.sidebarNav`);
             },
             undefined,
             reactModule,
         );
 
-        const sidebarImport = /\(await ([^;]*?)\)\.SidebarElectronNavigation/;
-        module(
-            "사이드바 로딩 진입점",
-            (source) =>
-                source.includes(").SidebarElectronNavigation") &&
-                sidebarImport.test(source),
-            (loader) => {
-                loader.source = loader.source.replace(
-                    sidebarImport,
-                    (_, promise) =>
-                        `(await ${api}.sidebarLoad(${promise})).SidebarElectronNavigation`,
-                );
-            },
-            "sidebar",
-        );
         module(
             "사이드바 행 컴포넌트 모듈",
             (source) =>
@@ -2634,7 +2600,7 @@
                 );
                 wrap(row, render, `${api}.sidebarRow`);
             },
-            "sidebar",
+            undefined,
             reactModule,
         );
 
@@ -2695,22 +2661,29 @@
             });
         }
 
-        for (const [label, marker] of [
-            ["사이드바 탐색 진입점 모듈", 'animatedIcon:"sidebar-new-chat"'],
-            ["사이드바 아이콘 진입점 모듈", "data-slate-sidebar-peek-area"],
+        for (const [label, marker, destination] of [
+            [
+                "사이드바 탐색 진입점 모듈",
+                'animatedIcon:"sidebar-new-chat"',
+                /destinationId:([\w$]+)\.id\b/g,
+            ],
+            [
+                "사이드바 아이콘 진입점 모듈",
+                "data-slate-sidebar-peek-area",
+                /"data-sidebar-destination":([\w$]+)\.id\b/g,
+            ],
         ]) {
             module(
                 label,
                 (source) =>
                     source.includes(marker) &&
-                    source.includes("data-sidebar-destination"),
+                    source.search(destination) !== -1,
                 (navigation) => {
                     navigation.source = navigation.source.replaceAll(
-                        /"data-sidebar-destination":([\w$]+)\.id/g,
+                        destination,
                         '"data-checker-next-href":$1.newTabPath??$1.href,$&',
                     );
                 },
-                "sidebar",
             );
         }
 
@@ -2728,7 +2701,6 @@
                     `"data-checker-next-href":"/",onClick:${start}`,
                 );
             },
-            "sidebar",
         );
 
         const projectRow = /projectId:([\w$]+),actions:[\w$]+/g;
@@ -2749,7 +2721,6 @@
                     `"data-checker-next-href":${api}.projectHref(${row[1]}),${row[0]}`,
                 );
             },
-            "sidebar",
         );
 
         module(
@@ -2779,10 +2750,16 @@
                     "isTppConversation:",
                 ].every((property) => props.includes(property)),
             );
-        module("모델 컨트롤 모듈", modelPicker, (picker) => {
-            const renderPicker = exported(picker, "모델 컨트롤", modelPicker);
-            wrap(picker, renderPicker, `${api}.picker`);
-        });
+        module(
+            "모델 컨트롤 모듈",
+            modelPicker,
+            (picker) => {
+                const renderPicker = exported(picker, "모델 컨트롤", modelPicker);
+                wrap(picker, renderPicker, `${api}.picker`);
+            },
+            undefined,
+            scopeModule,
+        );
 
         const mapsTurns = (source) =>
             /\brenderedTurns:([\w$]+)(?![\w$])[\s\S]*?(?<![\w$.])\1\.map\(/.test(
@@ -2798,7 +2775,7 @@
             "chat",
         );
 
-        module(
+        const pageModule = module(
             "대화 페이지 모듈",
             (source) => source.includes("ChatGptConversationPage:"),
             (page) => {
@@ -2828,7 +2805,19 @@
                     ],
                     "대화 ID 상태",
                 );
-                append(page, `${api}.register({serverId:${selector}});`);
+                const [namespace, key] = selector.split(".");
+                const [, id] = single(
+                    [
+                        ...page.source.matchAll(
+                            new RegExp(
+                                `(?<![\\w$])${RegExp.escape(namespace)}=[\\w$]+\\("([^"]+)"\\)`,
+                                "g",
+                            ),
+                        ),
+                    ],
+                    "会话 ID 状态导入",
+                );
+                bindings.serverId = [id, key];
                 wrap(page, view, `${api}.chatView`);
             },
             "chat",
@@ -3278,6 +3267,8 @@
                 wrap(dot, renderDot, `${api}.dotPicker`);
             },
             "dot",
+            scopeModule,
+            subscriptionModule,
         );
 
         const conversationOrigin =
@@ -3674,6 +3665,8 @@
             "chat",
             contentModule,
             copyModule,
+            subscriptionModule,
+            pageModule,
         );
 
         const copyButton = (label, role, writeCall, getFields) => {
@@ -3692,28 +3685,34 @@
                     );
                     const start = source.lastIndexOf(surface, write.index);
                     if (start < 0) throw new Error("복사 동작을 찾을 수 없음");
-                    let click = source.slice(start, write.index);
-                    for (const [name, value] of getFields(write)) {
-                        const [assignment] = single(
-                            [
-                                ...click.matchAll(
-                                    new RegExp(
-                                        `(?:;(?:let|const|var) |,)${RegExp.escape(name)}=(?!=)`,
-                                        "g",
+                    const body = source.indexOf(";", start) + 1;
+                    if (!body || body > write.index)
+                        throw new Error("복사 동작을 찾을 수 없음");
+                    let click = source.slice(body, write.index);
+                    if (role === "user") {
+                        const [, payload] = write;
+                        click = `const ${payload}=checkerCopy.current?.()??(()=>{${click};return ${payload}})()`;
+                    } else {
+                        for (const [name, value] of getFields(write)) {
+                            const [assignment] = single(
+                                [
+                                    ...click.matchAll(
+                                        new RegExp(
+                                            `(?:(?:^|;)(?:let|const|var) |,)${RegExp.escape(name)}=(?!=)`,
+                                            "g",
+                                        ),
                                     ),
-                                ),
-                            ],
-                            label,
-                        );
-                        click = click.replace(
-                            assignment,
-                            () => `${assignment}checkerText!=null?${value}:`,
-                        );
+                                ],
+                                label,
+                            );
+                            click = click.replace(
+                                assignment,
+                                () =>
+                                    `${assignment}checkerText!=null?${value}:`,
+                            );
+                        }
+                        click = `const checkerText=checkerCopy.current?.();${click}`;
                     }
-                    click = click.replace(
-                        ";",
-                        ";const checkerText=checkerCopy.current?.();",
-                    );
                     const [, props] = source.match(
                         /^function [\w$]+\(([\w$]+)\)/,
                     );
@@ -3721,7 +3720,7 @@
                         button,
                         source,
                         source
-                            .slice(0, start)
+                            .slice(0, body)
                             .replace(
                                 "{",
                                 () =>
@@ -3743,7 +3742,6 @@
             "사용자 메시지 복사 버튼",
             "user",
             /;\(0,[\w$]+\.[\w$]+\)\(([\w$]+),[\w$]+\)\.then\(/,
-            ([, payload]) => [[payload, "checkerText"]],
         );
         copyButton(
             "어시스턴트 메시지 복사 버튼",
