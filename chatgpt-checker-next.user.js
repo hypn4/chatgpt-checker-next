@@ -58,6 +58,26 @@
   const CHATGPT_RUNTIME_MODEL_SET_EVENT = "checker-next-runtime-model-set";
   const CHATGPT_RUNTIME_CUSTOM_VALUE = "__checker_next_custom__";
 
+  function createSignal(initialValue) {
+    let value = initialValue;
+    const listeners = new Set();
+    return {
+      get: () => value,
+      set(next) {
+        if (Object.is(value, next)) return;
+        value = next;
+        for (const listener of listeners) listener();
+      },
+      notify() {
+        for (const listener of listeners) listener();
+      },
+      subscribe(listener) {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+    };
+  }
+
   let powDifficulty = "...";
   let powRadix = localStorage.getItem(CHATGPT_POW_RADIX_KEY) === "16" ? 16 : 10;
   let chatgptModuleInjectionEnabled =
@@ -81,6 +101,18 @@
     isChatgptMode && localStorage.getItem(CHATGPT_AUTO_COLLAPSE_KEY) !== "false";
   let chatgptSelectionPopoverDisabled =
     isChatgptMode && localStorage.getItem(CHATGPT_SELECTION_POPOVER_DISABLED_KEY) === "true";
+  let chatgptFakePlanValue = isChatgptMode
+    ? localStorage.getItem(CHATGPT_FAKE_PLAN_KEY) || "pro"
+    : "pro";
+  let chatgptFakePlanEnabled =
+    isChatgptMode && localStorage.getItem(CHATGPT_FAKE_PLAN_ENABLED_KEY) === "true";
+  const newTabSignal = createSignal(chatgptNewTabEnabled);
+  const copySignal = createSignal(chatgptCopyButtonEnabled);
+  const messageInfoSignal = createSignal(chatgptMessageInfoEnabled);
+  const earlyActionsSignal = createSignal(chatgptEarlyActionsEnabled);
+  const approvalSignal = createSignal(chatgptApprovalEnabled);
+  let runtimeModelController = null;
+  let runtimeBridge = null;
   let chatgptSelectionPopoverStyle;
   let userRegionValue = null;
   let billingCurrency = null;
@@ -103,6 +135,21 @@
   }
   const NOT_STARTED_BADGE = '<span style="color:#9ca3af"> (未开始)</span>';
 
+  function compileChatgptModule(source) {
+    const script = document.createElement("script");
+    script.nonce = document.querySelector("script[nonce]")?.nonce ?? "";
+    script.textContent = `"use strict";globalThis.__checkerNextModule=Object.values({${source}})[0];`;
+    try {
+      document.head.append(script);
+      const factory = pageWindow.__checkerNextModule;
+      if (typeof factory !== "function") throw new Error("页面未能执行模块补丁");
+      return factory;
+    } finally {
+      script.remove();
+      delete pageWindow.__checkerNextModule;
+    }
+  }
+
   function installChatgptModuleInjection() {
     chatgptModuleInjectionStarted = true;
     const prototype = pageWindow.Function.prototype;
@@ -110,19 +157,59 @@
     let runtime;
     const install = (require) => {
       if (typeof require.ir !== "function") throw new Error("原生模块加载接口未找到");
-      const { patches, bindings } = createChatgptModulePatches();
-      const entries = patches.concat(createChatgptModuleData());
-      installChatgptRuntimeBridge(require, bindings);
-      const processed = new WeakMap();
-      const bootstrap = new Set(Object.keys(require.m));
+      const rawModules = require.m;
+      const rawFactories = new Map();
+      const moduleControllers = new Map();
+      const bootstrap = new Set(Object.keys(rawModules));
       const chunks = new Map();
       const routes = new Map();
       const loads = new Map();
       const loadErrors = new Map();
-      let initialRoutes,
-        router,
-        stopRouter,
-        scheduled = false;
+      let initialRoutes;
+      let router;
+      let stopRouter;
+      let scheduled = false;
+
+      const defineConfigurable = (exportsObject, getters, values) => {
+        if (getters) {
+          for (const key of Object.keys(getters)) {
+            if (!Object.hasOwn(exportsObject, key)) {
+              Object.defineProperty(exportsObject, key, {
+                configurable: true,
+                enumerable: true,
+                get: getters[key],
+              });
+            }
+          }
+        }
+        if (values) {
+          for (const key of Object.keys(values)) {
+            if (!Object.hasOwn(exportsObject, key)) {
+              Object.defineProperty(exportsObject, key, {
+                configurable: true,
+                enumerable: true,
+                writable: true,
+                value: values[key],
+              });
+            }
+          }
+        }
+      };
+      const configurableRequire = new Proxy(require, {
+        get(target, prop, receiver) {
+          return prop === "d" ? defineConfigurable : Reflect.get(target, prop, receiver);
+        },
+      });
+
+      const schedule = () => {
+        if (scheduled) return;
+        scheduled = true;
+        queueMicrotask(publish);
+      };
+      const ALL_PAGES = ["home", "chat", "dot"];
+      const isEntryEnabled = (entry) =>
+        !entry.use || ALL_PAGES.some((page) => Boolean(entry.use(getChatgptModuleItems(page), page)));
+      const { entries, resetComponents } = createChatgptFeatureSystem(require, isEntryEnabled);
       const url = (value) => new URL(value, pageWindow.location.href).href;
       const assetId = (value) => {
         const id = new URL(value, pageWindow.location.href).pathname.match(
@@ -135,8 +222,9 @@
         if (!namespace?.__webpack_modules__) return;
         try {
           if (!Array.isArray(namespace.__rspack_esm_ids)) throw new Error("原生模块资源标识未提供");
-          for (const id of namespace.__rspack_esm_ids)
+          for (const id of namespace.__rspack_esm_ids) {
             chunks.set(String(id), namespace.__webpack_modules__);
+          }
         } catch (error) {
           reportChatgptInjectionFailure(`原生模块登记失败：${error}`);
         }
@@ -144,13 +232,14 @@
       const inspect = () => {
         const manifest = pageWindow.__reactRouterManifest;
         const ids = router?.state.matches.map(({ route }) => route.id) ?? initialRoutes;
-        if (!ids?.length)
+        if (!ids?.length) {
           return {
             delivered: false,
             pending: ["原生路由入口"],
             loading: [],
             errors: [],
           };
+        }
         const files = new Set();
         for (const id of ids) {
           const route = manifest?.routes?.[id];
@@ -160,8 +249,9 @@
             route.clientLoaderModule,
             route.clientActionModule,
             ...(route.imports ?? []),
-          ])
+          ]) {
             if (file) files.add(url(file));
+          }
         }
         const pending = ids.filter((id) => !routes.has(id));
         const loading = [...loads.keys()]
@@ -185,19 +275,22 @@
         }
         const page = getChatgptPage(router?.state.location.pathname);
         const items = getChatgptModuleItems(page);
+        const refresh = [];
         for (const entry of entries) {
           if (entry.page !== undefined && entry.page !== page) continue;
           const feature = entry.use?.(items, page);
           if (entry.use && !feature) continue;
           const prefix = feature ? `${feature}：` : "";
           if (entry.error) errors.push(prefix + entry.error);
-          else if (entry.id === undefined || !candidates.has(entry.id))
+          else if (entry.id === undefined || !candidates.has(entry.id)) {
             errors.push(`${prefix}${entry.label}匹配到 0 个结果`);
-          else if (!entry.ready) pending.push(prefix + entry.label);
+          } else if (entry.needsRefresh) {
+            refresh.push(feature || entry.label);
+          } else if (!entry.ready) pending.push(prefix + entry.label);
         }
-        return { delivered: true, pending, loading, errors };
+        return { delivered: true, pending, loading, errors, refresh: [...new Set(refresh)] };
       };
-      const publish = () => {
+      function publish() {
         scheduled = false;
         try {
           chatgptModuleState = inspect();
@@ -207,85 +300,191 @@
             pending: [],
             loading: [],
             errors: [String(error)],
+            refresh: [],
           };
         }
-        for (const error of chatgptModuleState.errors)
+        for (const error of chatgptModuleState.errors) {
           reportChatgptFailure(`模块注入失败：${error}`);
+        }
         updateChatgptInjectionStatus();
+      }
+      const markReady = (entry) => {
+        entry.ready = true;
+        entry.error = undefined;
+        for (const resume of entry.consumers ?? []) resume();
+        schedule();
       };
-      const schedule = () => {
-        if (scheduled) return;
-        scheduled = true;
-        queueMicrotask(publish);
-      };
-      refreshChatgptModuleState = schedule;
-      const patch = (id, factory) => {
-        if (processed.has(factory)) return processed.get(factory);
-        const source = factory.toString();
-        const matched = entries.filter((entry) => entry.predicate(source));
-        if (!matched.length) {
-          processed.set(factory, factory);
-          return factory;
-        }
-        const target = { id, source, factory };
-        const pending = new Set(matched);
-        const waiting = new Set(
-          matched.flatMap((entry) => entry.after ?? []).filter((entry) => !entry.ready),
-        );
-        const ready = (entry) => {
-          entry.ready = true;
-          entry.error = undefined;
-          for (const resume of entry.consumers ?? []) resume();
-          schedule();
-        };
-        const advance = (executing = false) => {
-          for (const entry of pending) {
-            const missing = entry.after?.find((dependency) => !dependency.ready);
-            entry.id ??= id;
-            if (missing && !executing) continue;
-            pending.delete(entry);
-            try {
-              if (entry.id !== id) throw new Error(`${entry.label}匹配到多个模块`);
-              if (missing) throw new Error(`${missing.label}尚未挂接`);
-              if (entry.read) {
-                queueMicrotask(() => {
-                  try {
-                    entry.read(require(id));
-                    ready(entry);
-                  } catch (error) {
-                    entry.error = `读取${entry.label}失败：${error}`;
-                    schedule();
+      const activateModule = (id) => {
+        let controller = moduleControllers.get(id);
+        if (!controller) {
+          const factory = rawFactories.get(id);
+          const target = { id, source: factory.toString(), factory };
+          const matched = entries.filter((entry) => entry.matches?.has(id));
+          const applied = new Set();
+          const pending = new Set();
+          const exportEntries = [];
+          const waiting = new Set();
+          const advance = (executing = false) => {
+            let changed = false;
+            for (const entry of pending) {
+              const missing = entry.after?.find((dependency) => !dependency.ready);
+              if (missing && !executing) continue;
+              pending.delete(entry);
+              applied.add(entry);
+              try {
+                if (entry.multi) throw new Error(`${entry.label}匹配到多个模块`);
+                if (missing) throw new Error(`${missing.label}尚未挂接`);
+                if (entry.transform) {
+                  const draft = {
+                    id,
+                    source: target.source,
+                    declarations: target.declarations,
+                  };
+                  entry.transform(draft);
+                  if (draft.source !== target.source) {
+                    target.source = draft.source;
+                    target.declarations = undefined;
+                    changed = true;
+                  } else {
+                    target.declarations = draft.declarations;
                   }
-                });
-              } else {
-                entry.apply(target);
-                ready(entry);
+                }
+                if (entry.onExports) exportEntries.push(entry);
+                if (entry.eager) {
+                  queueMicrotask(() => {
+                    try {
+                      require(id);
+                    } catch (error) {
+                      entry.ready = false;
+                      entry.error = `读取${entry.label}失败：${error}`;
+                      schedule();
+                    }
+                  });
+                }
+                markReady(entry);
+              } catch (error) {
+                entry.ready = false;
+                entry.error = `${entry.label}挂接失败：${error}`;
+                schedule();
               }
-            } catch (error) {
-              entry.ready = false;
-              entry.error = `${entry.label}挂接失败：${error}`;
-              schedule();
             }
+            if (changed) {
+              try {
+                target.factory = compileChatgptModule(target.source);
+              } catch (error) {
+                for (const entry of applied) {
+                  if (entry.transform && entry.ready) {
+                    entry.ready = false;
+                    entry.error = `${entry.label}挂接失败：${error}`;
+                  }
+                }
+                schedule();
+              }
+            }
+            if (!pending.size) for (const dep of waiting) dep.consumers.delete(advance);
+          };
+          function intercepted(module, exports) {
+            if (pending.size) advance(true);
+            const result = Reflect.apply(target.factory, this, [
+              module,
+              exports,
+              configurableRequire,
+            ]);
+            for (const entry of exportEntries) {
+              if (entry.id !== id || entry.error) continue;
+              try {
+                entry.onExports(module.exports, id);
+              } catch (error) {
+                entry.ready = false;
+                entry.error = `${entry.label}挂接失败：${error}`;
+                schedule();
+              }
+            }
+            return result;
           }
-          if (!pending.size) for (const entry of waiting) entry.consumers.delete(advance);
-        };
-        for (const entry of waiting) {
-          entry.consumers ??= new Set();
-          entry.consumers.add(advance);
+          controller = {
+            intercepted,
+            sync() {
+              for (const entry of matched) {
+                if (!(entry.transform || entry.onExports) || !isEntryEnabled(entry)) continue;
+                if (applied.has(entry) || pending.has(entry)) continue;
+                if (Object.hasOwn(require.c, id)) {
+                  entry.needsRefresh = true;
+                  continue;
+                }
+                pending.add(entry);
+                for (const dep of entry.after ?? []) {
+                  if (!dep.ready) {
+                    dep.consumers ??= new Set();
+                    dep.consumers.add(advance);
+                    waiting.add(dep);
+                  }
+                }
+              }
+              if (pending.size) advance();
+            },
+          };
+          moduleControllers.set(id, controller);
         }
-        advance();
-        function deferred(...args) {
-          if (pending.size) advance(true);
-          return Reflect.apply(target.factory, this, args);
-        }
-        const result = pending.size ? deferred : target.factory;
-        processed.set(factory, result);
-        return result;
+        controller.sync();
+        return controller.intercepted;
       };
-      for (const [id, factory] of Object.entries(require.m)) require.m[id] = patch(id, factory);
-      require.m = new Proxy(require.m, {
+      const discover = (id, factory) => {
+        if (rawFactories.get(id) === factory) return rawModules[id];
+        rawFactories.set(id, factory);
+        const source = factory.toString();
+        let needsIntercept = false;
+        for (const entry of entries) {
+          if (!entry.predicate(source)) continue;
+          entry.matches ??= new Set();
+          entry.matches.add(id);
+          if (entry.id === undefined) entry.id = id;
+          else if (entry.id !== id) entry.multi = true;
+          if (!entry.transform && !entry.onExports) {
+            if (entry.multi) {
+              entry.ready = false;
+              entry.error = `${entry.label}挂接失败：Error: ${entry.label}匹配到多个模块`;
+            } else {
+              markReady(entry);
+            }
+          } else if (isEntryEnabled(entry)) {
+            needsIntercept = true;
+          }
+        }
+        return needsIntercept ? activateModule(id) : factory;
+      };
+      const syncActiveEntries = () => {
+        resetComponents();
+        for (const entry of entries) {
+          if (!isEntryEnabled(entry)) {
+            entry.needsRefresh = false;
+            continue;
+          }
+          if (entry.multi) {
+            entry.ready = false;
+            entry.error = `${entry.label}挂接失败：Error: ${entry.label}匹配到多个模块`;
+            continue;
+          }
+          if (!entry.transform && !entry.onExports) {
+            if (entry.id !== undefined) markReady(entry);
+            continue;
+          }
+          if (entry.id === undefined) continue;
+          if (!moduleControllers.has(entry.id) && Object.hasOwn(require.c, entry.id)) {
+            entry.needsRefresh = true;
+          } else {
+            entry.needsRefresh = false;
+            const intercepted = activateModule(entry.id);
+            if (rawModules[entry.id] !== intercepted) rawModules[entry.id] = intercepted;
+          }
+        }
+        schedule();
+      };
+      refreshChatgptModuleState = syncActiveEntries;
+      for (const [id, factory] of Object.entries(rawModules)) rawModules[id] = discover(id, factory);
+      require.m = new Proxy(rawModules, {
         set(target, id, factory) {
-          target[id] = patch(id, factory);
+          target[id] = discover(id, factory);
           return true;
         },
       });
@@ -397,76 +596,277 @@
     prototype.call = hook;
   }
 
-  function installChatgptRuntimeBridge(require, bindings) {
-    const { location } = pageWindow;
-    const conversations = new Map();
-    const dotControllers = new Map();
-    let dotMessageContext;
-    const origins = new Map();
-    const customModels = new Map();
-    const controls = new Set();
-    const composers = new WeakMap();
-    const pasteModes = new WeakMap();
+  function createChatgptFeatureSystem(require, isEntryEnabled) {
+    const api = "globalThis.__checkerNextRuntimeModelBridge";
+    const entries = [];
+    const componentRules = [];
+    let resolvedComponents = new WeakMap();
+    const resetComponents = () => {
+      resolvedComponents = new WeakMap();
+    };
+    const bindings = {};
     const native = new Proxy(
       {},
       {
         get(target, name) {
-          const binding = bindings[name];
-          return binding ? require(binding[0])[binding[1]] : target[name];
+          if (name in target) return target[name];
+          return bindings[name]?.();
         },
       },
     );
-    let appScope,
-      watchedEnvironmentScope,
-      stopWatchingEnvironment,
-      homeScope,
-      homeOrigin,
-      scheduled = false,
-      lastState;
-    const activeControl = () =>
-      [...controls].findLast(
-        (control) =>
-          control.active &&
-          control.route.pathname === location.pathname &&
-          (control.route.search ?? "") === location.search,
-      );
-    const composerState = (view) => {
-      let state = composers.get(view);
-      if (!state) {
-        state = {};
-        composers.set(view, state);
+    const shared = {
+      appScope: null,
+      homeScope: null,
+      conversations: new Map(),
+      headerExtensions: [],
+      renderAssistantInfo: null,
+      assistantSlots: [],
+      assistantActionsContext: null,
+    };
+
+    const single = (items, label) => {
+      if (items.length !== 1) throw new Error(`${label}匹配到 ${items.length} 个结果`);
+      return items[0];
+    };
+    const readExports = (exportsObject) => {
+      const pairs = [];
+      for (const key of Object.keys(exportsObject)) {
+        try {
+          pairs.push([key, exportsObject[key]]);
+        } catch (error) {
+          if (error?.name !== "ReferenceError") throw error;
+        }
       }
-      return state;
+      return pairs;
     };
-    const pasteThreshold = (mode, threshold) => {
-      if (mode === "text") return Infinity;
-      if (mode === "auto" || mode === "file") return 1;
-      return threshold;
-    };
-    const subscribeNewTab = (listener) => {
-      pageWindow.addEventListener(CHATGPT_NEW_TAB_EVENT, listener);
-      return () => pageWindow.removeEventListener(CHATGPT_NEW_TAB_EVENT, listener);
-    };
-    const getNewTabEnabled = () => chatgptNewTabEnabled;
-    const useNewTab = () =>
-      native.useSyncExternalStore(subscribeNewTab, getNewTabEnabled, getNewTabEnabled);
-    const subscribeCopy = (listener) => {
-      pageWindow.addEventListener(CHATGPT_COPY_EVENT, listener);
-      return () => pageWindow.removeEventListener(CHATGPT_COPY_EVENT, listener);
-    };
-    const getCopyEnabled = () => chatgptCopyButtonEnabled;
-    const subscribeEarlyActions = (listener) => {
-      pageWindow.addEventListener(CHATGPT_EARLY_ACTIONS_EVENT, listener);
-      return () => pageWindow.removeEventListener(CHATGPT_EARLY_ACTIONS_EVENT, listener);
-    };
-    const getEarlyActionsEnabled = () => chatgptEarlyActionsEnabled;
-    const useEarlyActions = () =>
-      native.useSyncExternalStore(
-        subscribeEarlyActions,
-        getEarlyActionsEnabled,
-        getEarlyActionsEnabled,
+    const findExport = (exportsObject, label, select) => {
+      const matches = readExports(exportsObject).filter(([key, value]) =>
+        typeof select === "string" ? key === select : select(value, key),
       );
-    const after = (fn, callback) => {
+      const byValue = new Map();
+      for (const [key, value] of matches) {
+        let keys = byValue.get(value);
+        if (!keys) {
+          keys = [];
+          byValue.set(value, keys);
+        }
+        keys.push(key);
+      }
+      const [value, keys] = single([...byValue.entries()], label);
+      return [keys, value];
+    };
+    const matchFunction = (select) => (value, key) =>
+      typeof value === "function" &&
+      (typeof select === "string" ? key === select : select(value.toString(), value, key));
+    const wrapExport = (exportsObject, label, select, createWrapper) => {
+      const [keys, fn] = findExport(exportsObject, label, matchFunction(select));
+      const wrapped = createWrapper(fn);
+      for (const key of keys) {
+        Object.defineProperty(exportsObject, key, {
+          configurable: true,
+          enumerable: true,
+          get: () => wrapped,
+        });
+      }
+      return fn;
+    };
+    const parseExportGetters = (source) => {
+      const header = source.match(/^[^(]+\([^,]+,([^,]+),([^)]*)\)\{/);
+      if (!header) return {};
+      const [, exportsName, requireName] = header;
+      const match = source.match(
+        new RegExp(
+          `${RegExp.escape(requireName)}\\.d\\(${RegExp.escape(exportsName)},\\{([^{}]*)\\}`,
+        ),
+      );
+      if (!match) return {};
+      return Object.fromEntries(
+        [...match[1].matchAll(/(?:^|,)([\w$]+):\(\)=>([\w$.]+)/g)].map((entry) => [
+          entry[1],
+          entry[2],
+        ]),
+      );
+    };
+    const imported = (source, reference, label) => {
+      const [namespace, key] = reference.split(".");
+      const [, id] = single(
+        [
+          ...source.matchAll(
+            new RegExp(`(?<![\\w$])${RegExp.escape(namespace)}=[\\w$]+\\("([^"]+)"\\)`, "g"),
+          ),
+        ],
+        label,
+      );
+      return [id, key];
+    };
+    const localNamespace = (source, moduleId, label) => {
+      const [, requireName] = source.match(/^[^(]+\([^,]+,[^,]+,([^)]*)\)\{/);
+      const [, namespace] = single(
+        [
+          ...source.matchAll(
+            new RegExp(
+              `([\\w$]+)=${RegExp.escape(requireName)}\\("${RegExp.escape(moduleId)}"\\)`,
+              "g",
+            ),
+          ),
+        ],
+        label,
+      );
+      return namespace;
+    };
+    const declarations = (target) => {
+      if (!target.declarations) {
+        const names = [
+          ...new Set(
+            [...target.source.matchAll(/\bfunction\s+([\w$]+)\(/g)].map((match) => match[1]),
+          ),
+        ];
+        const getters = names.length
+          ? compileChatgptModule(
+              target.source.replace(
+                "{",
+                `{return {${names.map((name) => `${JSON.stringify(name)}:()=>${name}`).join(",")}};`,
+              ),
+            )()
+          : {};
+        target.declarations = {};
+        for (const [name, get] of Object.entries(getters)) {
+          try {
+            const value = get();
+            if (typeof value === "function") target.declarations[name] = value;
+          } catch (error) {
+            if (error.name !== "ReferenceError") throw error;
+          }
+        }
+      }
+      return target.declarations;
+    };
+    const declared = (target, label, predicate) =>
+      single(
+        Object.entries(declarations(target)).filter(([, fn]) => predicate(fn.toString())),
+        label,
+      )[0];
+    const append = (target, addition) => {
+      target.source = `${target.source.slice(0, -1)};${addition}}`;
+      target.declarations = undefined;
+    };
+    const replace = (target, from, to) => {
+      if (!target.source.includes(from)) throw new Error("原生函数定义未匹配");
+      target.source = target.source.replace(from, () => to);
+      target.declarations = undefined;
+    };
+
+    const registerEntry = (entry) => {
+      for (const name of entry.provides ?? []) {
+        bindings[name] = () => {
+          if (!entry.id) return undefined;
+          delete bindings[name];
+          require(entry.id);
+          return native[name];
+        };
+      }
+      entries.push(entry);
+      return entry;
+    };
+    const hook = (label, predicate, onExports, options = {}) =>
+      registerEntry({
+        label,
+        predicate,
+        onExports,
+        page: options.page,
+        use: options.use,
+        after: options.after,
+        eager: options.eager,
+        provides: options.provides,
+      });
+    const bind = (name, label, predicate, select, options = {}) => {
+      let cachedKey;
+      const matcher = options.raw ? select : matchFunction(select);
+      const entry = hook(
+        label,
+        predicate,
+        (exportsObject) => {
+          const [[key]] = findExport(exportsObject, label, matcher);
+          cachedKey = key;
+        },
+        options,
+      );
+      bindings[name] = () => {
+        if (!entry.id) return undefined;
+        const exportsObject = require(entry.id);
+        cachedKey ??= findExport(exportsObject, label, matcher)[0][0];
+        return exportsObject[cachedKey];
+      };
+      return entry;
+    };
+    const wrap = (label, predicate, select, createWrapper, options = {}) =>
+      hook(
+        label,
+        predicate,
+        (exportsObject) => {
+          wrapExport(exportsObject, label, select, createWrapper);
+        },
+        options,
+      );
+    const patchSource = (label, predicate, transform, options = {}) =>
+      registerEntry({
+        label,
+        predicate,
+        transform,
+        onExports: options.onExports,
+        page: options.page,
+        use: options.use,
+        after: options.after,
+        provides: options.provides,
+      });
+    const wrapComponent = (label, predicate, rules, options = {}) => {
+      const pairs = typeof rules === "function" ? [[rules, options.wrap]] : rules;
+      const entry = registerEntry({
+        label,
+        predicate,
+        page: options.page,
+        use: options.use,
+        after: options.after,
+        provides: options.provides,
+      });
+      for (const [matchComponent, createWrapper] of pairs) {
+        componentRules.push({ entry, matchComponent, createWrapper });
+      }
+      return entry;
+    };
+    const resolveComponentType = (type) => {
+      if (typeof type !== "function") {
+        if (type && typeof type === "object" && typeof type.type === "function") {
+          const cachedMemo = resolvedComponents.get(type);
+          if (cachedMemo) return cachedMemo;
+          const inner = resolveComponentType(type.type);
+          const nextMemo = inner === type.type ? type : { ...type, type: inner };
+          resolvedComponents.set(type, nextMemo);
+          return nextMemo;
+        }
+        return type;
+      }
+      const cached = resolvedComponents.get(type);
+      if (cached) return cached;
+      let source;
+      let current = type;
+      for (const rule of componentRules) {
+        if (!isEntryEnabled(rule.entry)) continue;
+        if (rule.entry.after?.some((dep) => !dep.ready)) continue;
+        source ??= Function.prototype.toString.call(type);
+        if (rule.matchComponent(source, type)) {
+          current = rule.createWrapper(current);
+        }
+      }
+      resolvedComponents.set(type, current);
+      resolvedComponents.set(current, current);
+      return current;
+    };
+    const bindModuleRef = (name, [moduleId, exportKey]) => {
+      bindings[name] = () => require(moduleId)[exportKey];
+    };
+
+    const afterCall = (fn, callback) => {
       function wrapped(...args) {
         const result = fn.apply(this, args);
         try {
@@ -478,7 +878,7 @@
       }
       return wrapped;
     };
-    const observe = (fn, Observer) =>
+    const observeComponent = (fn, Observer) =>
       function (props) {
         return native.createElement(
           native.Fragment,
@@ -487,67 +887,30 @@
           native.createElement(native.ErrorBoundary, null, native.createElement(Observer, props)),
         );
       };
-    const useControl = (scope, value) => {
-      const control = native.useRef({}).current;
-      const route = scope.getOwnValue(native.routeScope);
-      native.useLayoutEffect(() => {
-        if (control.route !== route || control.conversationId !== value.conversationId)
-          control.error = null;
-        Object.assign(control, value, { scope, route });
-        controls.add(control);
-        scheduleState();
-        return () => {
-          controls.delete(control);
-          scheduleState();
-        };
-      }, [control, scope, route, value]);
+    const createStoreHook = (eventName, getSnapshot) => {
+      const subscribe = (listener) => {
+        pageWindow.addEventListener(eventName, listener);
+        return () => pageWindow.removeEventListener(eventName, listener);
+      };
+      return () => native.useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
     };
-    const scheduleState = () => {
-      if (scheduled) return;
-      scheduled = true;
-      queueMicrotask(() => {
-        scheduled = false;
-        const active = activeControl();
-        const isDot = active?.kind === "dot";
-        const model = active?.selectedModel;
-        const state = {
-          ready: true,
-          pathname: location.pathname,
-          search: location.search,
-          available: Boolean(
-            active && !active.loading && (isDot || (model?.slug && active.onModelChange)),
-          ),
-          loading: active?.loading ?? true,
-          origin: isDot ? "dot" : active?.isWorkConversation ? "work" : "chat",
-          model: model?.slug?.trim() || null,
-          thinkingEffort: model?.thinkingEffort ?? null,
-          models: active?.models ?? [],
-          error: active?.error ?? active?.sourceError ?? null,
-        };
-        const serialized = JSON.stringify(state);
-        if (serialized === lastState) return;
-        lastState = serialized;
-        pageWindow.dispatchEvent(
-          new pageWindow.CustomEvent("checker-next-runtime-model-state", {
-            detail: state,
-          }),
-        );
-      });
-    };
+    const useSignal = (signal) => () =>
+      native.useSyncExternalStore(signal.subscribe, signal.get, signal.get);
+
+    let watchedEnvironmentScope;
+    let stopWatchingEnvironment;
     const watchEnvironment = () => {
       const key = native.intl;
-      if (!appScope || !key || watchedEnvironmentScope?.node === appScope.node) return;
-      const scope = appScope;
+      const scope = shared.appScope;
+      if (!scope || !key || watchedEnvironmentScope?.node === scope.node) return;
       stopWatchingEnvironment?.();
       try {
-        stopWatchingEnvironment = scope.watch((scope) => {
+        stopWatchingEnvironment = scope.watch((current) => {
           try {
-            const intl = scope.get(key);
+            const intl = current.get(key);
             if (!intl) return;
             const timeZone = intl
-              .formatDateToParts(Date.now(), {
-                timeZoneName: "short",
-              })
+              .formatDateToParts(Date.now(), { timeZoneName: "short" })
               .find((part) => part.type === "timeZoneName")?.value;
             chatgptRuntimeEnvironmentState = {
               timeZone: timeZone ?? null,
@@ -563,334 +926,11 @@
         reportChatgptOperationFailure("订阅地区与时区", error);
       }
     };
-    const applyOrigin = (conversation) => {
-      const origin = origins.get(conversation?.conversation_id);
-      return origin === undefined ? conversation : { ...conversation, conversation_origin: origin };
-    };
-    const modelOptions = (data) => [
-      ...(data?.options ?? []),
-      ...(data?.internalOptions ?? []),
-      ...(data?.versionOptions?.flatMap((version) => version.options) ?? []),
-    ];
-    const extendModels = (data) => {
-      if (!data || customModels.size === 0) return data;
-      let modelConfigBySlug = data.modelConfigBySlug;
-      let internalOptions = data.internalOptions;
-      const options = modelOptions(data);
-      for (const [slug, efforts] of customModels) {
-        const model = modelConfigBySlug?.[slug] ?? { title: slug };
-        const additions = [...efforts].filter(
-          (effort) =>
-            effort !== null &&
-            !model.thinkingEfforts?.some((item) => item.thinking_effort === effort),
-        );
-        if (!modelConfigBySlug?.[slug] || additions.length) {
-          if (modelConfigBySlug === data.modelConfigBySlug)
-            modelConfigBySlug = { ...modelConfigBySlug };
-          modelConfigBySlug[slug] = additions.length
-            ? {
-                ...model,
-                thinkingEfforts: [
-                  ...(model.thinkingEfforts ?? []),
-                  ...additions.map((thinking_effort) => ({
-                    thinking_effort,
-                  })),
-                ],
-              }
-            : model;
-        }
-        for (const thinkingEffort of efforts) {
-          if (
-            options.some(
-              (option) =>
-                option.slug === slug && (option.thinkingEffort ?? null) === thinkingEffort,
-            )
-          )
-            continue;
-          const option = options.find((option) => option.slug === slug);
-          const title = model.title ?? option?.modelTitle ?? slug;
-          if (internalOptions === data.internalOptions)
-            internalOptions = [...(internalOptions ?? [])];
-          internalOptions.push({
-            ...option,
-            slug,
-            thinkingEffort,
-            title: thinkingEffort ?? title,
-            modelTitle: title,
-            selectedLabel: thinkingEffort === null ? title : `${title} ${thinkingEffort}`,
-          });
-        }
-      }
-      return modelConfigBySlug === data.modelConfigBySlug &&
-        internalOptions === data.internalOptions
-        ? data
-        : { ...data, modelConfigBySlug, internalOptions };
-    };
-    const formatLink = (reference) => {
-      const url = native.referenceUrl(reference);
-      const title = native.referenceText(reference);
-      return url ? native.markdownLink(title ?? url, url) : (title ?? "");
-    };
-    const messageText = (item, sources = []) => {
-      const references = item.contentReferences;
-      const parts = [];
-      const nodes = [{ node: native.parseMarkdown(item.content), prefix: "" }];
-      for (const { node, prefix, end: parentEnd } of nodes) {
-        const start = node.position?.start.offset;
-        const end = node.position?.end.offset;
-        if (start == null || end == null) continue;
-        if (
-          ["leafDirective", "textDirective"].includes(node.type) &&
-          node.name === "chatgpt-content-reference"
-        ) {
-          const match = native.resolveReference(node.attributes, references);
-          if (match)
-            parts.push({
-              start,
-              end,
-              prefix,
-              reference: match.reference,
-            });
-        } else if (node.type === "text") {
-          // 引用标题可含行内格式，标记可能跨越相邻的 Markdown 节点。
-          for (const match of item.content
-            .slice(start, parentEnd)
-            .matchAll(/\uE200[^\uE200\uE201]*\uE201/g)) {
-            const offset = start + match.index;
-            if (offset >= end) break;
-            const marker = match[0];
-            const reference = native.resolveReference({ marker_text: marker }, references)
-              ?.reference ?? {
-              type: marker.slice(1, -1).split("\uE202")[0],
-              matched_text: marker,
-            };
-            parts.push({
-              start: offset,
-              end: offset + marker.length,
-              prefix,
-              reference,
-            });
-          }
-        } else if (node.children) {
-          let continuation = prefix;
-          if (node.type === "blockquote") continuation += "> ";
-          else if (node.type === "listItem") {
-            const first = node.children[0]?.position?.start.offset;
-            if (first != null)
-              continuation = item.content
-                .slice(item.content.lastIndexOf("\n", first - 1) + 1, first)
-                .replace(/>(?![ \t])/g, "> ")
-                .replace(/[^> \t]/g, " ");
-          }
-          nodes.push(
-            ...node.children.map((node) => ({
-              node,
-              prefix: continuation,
-              end,
-            })),
-          );
-        }
-      }
-      let content = "";
-      let offset = 0;
-      for (const part of parts.sort((a, b) => a.start - b.start)) {
-        const { reference } = part;
-        let text;
-        if (reference.model_dil_v2) {
-          const markdown = native.fallbackMarkdown(reference);
-          if (markdown == null) throw new Error("富文本消息的 Markdown 尚未载入");
-          text = messageText(
-            {
-              content: markdown,
-              contentReferences: reference.source_content_references ?? [],
-            },
-            Object.values(reference.model_dil_v2.appData?.opGenui?.componentResults ?? {}).flatMap(
-              (component) =>
-                component.componentName === "Cite" ? (component.state?.items ?? []) : [],
-            ),
-          );
-        } else if (reference.category === "code_block") {
-          text = native
-            .markdown({
-              type: "code",
-              lang: reference.data.language,
-              value: native.codeContent(reference.data),
-            })
-            .trimEnd();
-        } else if (reference.category !== "visualization") {
-          const links = native.referenceSources(reference);
-          const [type, ...values] = reference.matched_text?.startsWith("\uE200")
-            ? reference.matched_text.slice(1, -1).split("\uE202")
-            : [];
-          if (links.length) {
-            text = links.map(formatLink).filter(Boolean).join(" ");
-          } else if (type === "url" && values.length === 2) {
-            text = formatLink({
-              title: values[0],
-              url: values[1],
-            });
-          } else if (type === "cite") {
-            text = values
-              .map((id) => sources.find((source) => source.ref_id === id))
-              .filter(Boolean)
-              .map(formatLink)
-              .filter(Boolean)
-              .join(" ");
-          } else {
-            text =
-              reference.link_markdown ??
-              reference.data?.content ??
-              native.referenceText(reference) ??
-              native.markerText(reference);
-          }
-        }
-        content += item.content.slice(offset, part.start);
-        content +=
-          typeof text === "string"
-            ? text.replaceAll("\n", `\n${part.prefix}`)
-            : item.content.slice(part.start, part.end);
-        offset = part.end;
-      }
-      content += item.content.slice(offset);
-      return native.messageText({
-        ...item,
-        content,
-        contentReferences: references,
-      });
-    };
-    const sidebarHref = (props) => {
-      if (props["data-checker-next-href"]) return props["data-checker-next-href"];
-      if (props.animatedIcon === "sidebar-new-chat") return "/";
-      if (props.animatedIcon === "sidebar-projects") return "/projects";
-      const destination = props.destinationId ?? props["data-sidebar-destination"];
-      if (!destination) return;
-      const prefix = "builtin:orbit:";
-      if (destination.startsWith(prefix)) return native.dotHref?.(destination.slice(prefix.length));
-      const routes = native.sidebarRoutes;
-      if (routes)
-        return Object.values(routes).find((route) => route.destinationId === destination)?.path;
-    };
-    const sidebarClick = (onClick) => (event) => {
-      if (
-        event.defaultPrevented ||
-        event.button !== 0 ||
-        event.metaKey ||
-        event.ctrlKey ||
-        event.shiftKey ||
-        event.altKey
-      )
-        return;
-      try {
-        onClick(event);
-      } finally {
-        event.preventDefault();
-      }
-    };
-    function CopyButton({ getText, message = false, disabled = false }) {
-      const [state, setState] = native.useState("idle");
-      const copying = native.useRef(false);
-      const timer = native.useRef();
-      native.useLayoutEffect(() => () => clearTimeout(timer.current), []);
-      const icon = state === "success" ? "copied" : state === "error" ? "copyError" : "copy";
-      const label =
-        state === "loading"
-          ? "正在复制"
-          : state === "success"
-            ? "已复制"
-            : state === "error"
-              ? "复制失败"
-              : message
-                ? "复制消息"
-                : "复制全文";
-      return native.createElement(
-        message ? "button" : native.button,
-        {
-          ...(message
-            ? {
-                type: "button",
-                className: "button ghost icon-button message-action-button",
-              }
-            : { color: "toolbar", size: "toolbar", uniform: true }),
-          disabled,
-          "aria-label": label,
-          title: label,
-          onClick: async (event) => {
-            event.stopPropagation();
-            if (copying.current) return;
-            copying.current = true;
-            clearTimeout(timer.current);
-            setState("loading");
-            try {
-              await pageWindow.navigator.clipboard.writeText(getText());
-              setState("success");
-            } catch (error) {
-              reportChatgptOperationFailure(message ? "复制消息" : "复制全文", error);
-              setState("error");
-            } finally {
-              copying.current = false;
-            }
-            timer.current = setTimeout(() => setState("idle"), 1000);
-          },
-        },
-        native.createElement(native.icon, {
-          icon: {
-            assets: {
-              16: native[`${icon}16`],
-              20: native[`${icon}20`],
-            },
-          },
-          size: message ? "secondary" : "leading",
-          "aria-hidden": true,
-        }),
-      );
-    }
-    function CopyHeader({ dot = false, allowsThreadContentOverlap, ...props }) {
-      const enabled = native.useSyncExternalStore(subscribeCopy, getCopyEnabled, getCopyEnabled);
-      if (!enabled || !native.shell?.HeaderAction || !native.shell?.HeaderToolbar?.Actions)
-        return null;
-      return native.createElement(
-        native.ErrorBoundary,
-        null,
-        native.createElement(
-          native.shell.HeaderAction,
-          {
-            actionId: "checker-next-copy-conversation",
-            align: "end",
-            order: 1,
-            unifiedSlotPosition: dot ? "thread" : undefined,
-            allowsThreadContentOverlap,
-          },
-          native.createElement(
-            native.shell.HeaderToolbar.Actions,
-            null,
-            native.createElement(CopyButton, props),
-          ),
-        ),
-      );
-    }
-    function DotCopy({ controller, header = false }) {
-      const timeline = native.useMemo(
-        () => controller.services.conversations.timeline(controller.roomId),
-        [controller],
-      );
-      const state = native.useSyncExternalStore(
-        timeline.subscribe,
-        timeline.getSnapshot,
-        timeline.getSnapshot,
-      );
-      const enabled = native.useSyncExternalStore(subscribeCopy, getCopyEnabled, getCopyEnabled);
-      if (!enabled) return null;
-      return native.createElement(header ? CopyHeader : CopyButton, {
-        dot: header,
-        disabled: state.messages.length === 0,
-        getText: () => formatDotConversation(controller),
-      });
-    }
-    let AssistantInfo;
+
     const bridge = {
       register(values) {
         Object.assign(native, values);
-        if (values.Component) {
+        if (values.Component && !native.ErrorBoundary) {
           native.ErrorBoundary = class extends values.Component {
             state = { failed: false };
             static getDerivedStateFromError() {
@@ -908,413 +948,879 @@
       },
       formatDateToParts(value, options) {
         const key = native.intl;
-        return key ? appScope?.get(key)?.formatDateToParts(value, options) : undefined;
+        return key ? shared.appScope?.get(key)?.formatDateToParts(value, options) : undefined;
       },
-      sidebarNav(fn) {
-        return function (props) {
-          const enabled = useNewTab();
-          const to =
-            enabled &&
-            props.to == null &&
-            !props.disabled &&
-            props.interactive !== false &&
-            String(props["aria-disabled"]) !== "true" &&
-            sidebarHref(props);
-          return native.createElement(
-            fn,
-            to
-              ? {
-                  ...props,
-                  to,
-                  onClick: props.onClick ? sidebarClick(props.onClick) : undefined,
-                }
-              : props,
-          );
-        };
+      refreshAccounts() {
+        return shared.appScope?.queryClient.invalidateQueries(
+          {
+            predicate: ({ queryKey: [category, key] }) =>
+              (category === "accounts" && key === "check") ||
+              (category === "usage-settings" && key === "accounts-check"),
+          },
+          { throwOnError: true },
+        );
       },
-      sidebarButton(fn) {
-        return function (props) {
-          const enabled = useNewTab();
-          const button = fn(props);
-          const href = enabled && !button.props.disabled && sidebarHref(props);
-          if (!href) return button;
-          const attributes = { ...button.props };
-          delete attributes.type;
-          delete attributes.disabled;
-          return native.createElement("a", {
-            ...attributes,
-            href,
-            onClick: attributes.onClick ? sidebarClick(attributes.onClick) : undefined,
+    };
+    pageWindow.__checkerNextRuntimeModelBridge = bridge;
+    runtimeBridge = bridge;
+
+    const isUserMessageComponent = (source) =>
+      source.includes('"user-message"') && /sentAtMs:[\w$]+\.sentAtMs\b/.test(source);
+    const isMessageActionsComponent = (source) =>
+      source.includes("assistantItem:") && source.includes("copyText:");
+    const isTurnViewComponent = (source) =>
+      source.includes("favoriteSourceMessageIds:") &&
+      source.includes(".messageIds") &&
+      source.includes("imageItems:");
+    const messageModule = (source) =>
+      source.includes("getCopyHtml") && source.includes("sourcesAction:");
+    const findUserMessage = (messages) => declared(messages, "消息组件", isUserMessageComponent);
+    const findMessageActions = (messages) =>
+      declared(messages, "消息操作栏", isMessageActionsComponent);
+    const usesFormattedCopy = (items, page) =>
+      page === "chat" && !items.raw && (items.copy || items.details);
+
+    hook(
+      "国际化状态模块",
+      (source) => source.includes('locale:"en",messages:{}') && !source.includes(".formatMessage"),
+      (exportsObject) => {
+        const [, intl] = findExport(exportsObject, "国际化状态接口", (value) => value != null);
+        bridge.register({ intl });
+      },
+      { provides: ["intl"] },
+    );
+
+    const reactModule = hook(
+      "React 模块",
+      (source) => source.includes(".useSyncExternalStore=") && source.includes(".createElement="),
+      (exportsObject) => {
+        const rawCreateElement = exportsObject.createElement;
+        bridge.register({ ...exportsObject, createElement: rawCreateElement });
+        Object.defineProperty(exportsObject, "createElement", {
+          configurable: true,
+          enumerable: true,
+          writable: true,
+          value: (type, props, ...children) =>
+            rawCreateElement(resolveComponentType(type), props, ...children),
+        });
+      },
+    );
+
+    hook(
+      "JSX 运行时模块",
+      (source) =>
+        source.includes(".jsx=") && source.includes(".jsxs=") && source.includes(".Fragment="),
+      (exportsObject) => {
+        for (const key of ["jsx", "jsxs"]) {
+          const rawJsx = exportsObject[key];
+          if (typeof rawJsx !== "function") continue;
+          Object.defineProperty(exportsObject, key, {
+            configurable: true,
+            enumerable: true,
+            writable: true,
+            value: (type, props, itemKey) => rawJsx(resolveComponentType(type), props, itemKey),
           });
-        };
+        }
       },
-      sidebarRow(fn) {
-        return function (props) {
-          const enabled = useNewTab();
-          const href =
-            enabled && !props.hasNavigationLink && !props.isDisabled && sidebarHref(props);
-          if (!href) return native.createElement(fn, props);
-          const [content, ...actions] = props.children;
-          return native.createElement(
-            fn,
-            { ...props, hasNavigationLink: true },
-            native.createElement(
-              "a",
-              {
-                href,
-                draggable: false,
-                "data-interactive-row-link": true,
-                "aria-label": props["aria-label"],
-                "aria-labelledby": props["aria-labelledby"],
-                "aria-current": props.isActive ? "page" : undefined,
-                className:
-                  "flex min-w-0 flex-1 before:pointer-events-auto before:absolute before:inset-0 before:-z-10 before:rounded-[inherit] focus-visible:before:outline focus-visible:before:outline-2 focus-visible:before:outline-offset-[-2px] focus-visible:before:outline-ring",
-              },
-              content,
-            ),
-            ...actions,
-          );
-        };
-      },
-      projectHref: (id) => native.projectHref?.(id),
-      scope(fn) {
-        return after(fn, (_, scope) => {
-          if (scope.scope.__scopeBrand === "AppScope") {
-            appScope = scope;
-            queueMicrotask(watchEnvironment);
-          }
+    );
+
+    const readsScope = (source) =>
+      source.includes(".useMemo)") && source.includes(".chain=") && source.includes(".value=");
+    const scopeModule = hook("状态作用域模块", readsScope, (exportsObject) => {
+      const [[key], fn] = findExport(exportsObject, "状态作用域接口", matchFunction(readsScope));
+      const wrapped = afterCall(fn, (_, scope) => {
+        if (scope.scope.__scopeBrand === "AppScope") {
+          shared.appScope = scope;
+          queueMicrotask(watchEnvironment);
+        }
+        if (
+          scope.scope.__scopeBrand === "ComposerScope" &&
+          scope.value.kind === "new" &&
+          scope.value.entrypoint === "home"
+        ) {
+          const route = scope.getOwnValue(native.routeScope);
           if (
-            scope.scope.__scopeBrand === "ComposerScope" &&
-            scope.value.kind === "new" &&
-            scope.value.entrypoint === "home"
+            route.pathname === pageWindow.location.pathname &&
+            (route.search ?? "") === pageWindow.location.search
           ) {
-            const route = scope.getOwnValue(native.routeScope);
-            if (route.pathname === location.pathname && (route.search ?? "") === location.search)
-              homeScope = { pathname: route.pathname, scope };
+            shared.homeScope = { pathname: route.pathname, scope };
           }
-        });
-      },
-      picker(fn) {
-        function Observer(props) {
-          const scope = native.useScope(native.composerScope);
-          const models = native.useMemo(() => {
-            const models = new Map();
-            for (const [slug, model] of Object.entries(props.models?.modelConfigBySlug ?? {})) {
-              models.set(slug, {
-                slug,
-                title: model.title ?? slug,
-                thinkingEfforts: (model.thinkingEfforts ?? []).map(
-                  (effort) => effort.thinking_effort,
-                ),
-              });
-            }
-            for (const option of modelOptions(props.models)) {
-              let model = models.get(option.slug);
-              if (!model) {
-                model = {
-                  slug: option.slug,
-                  title: option.modelTitle ?? option.title ?? option.slug,
-                  thinkingEfforts: [],
-                };
-                models.set(option.slug, model);
-              }
-              if (
-                option.thinkingEffort != null &&
-                !model.thinkingEfforts.includes(option.thinkingEffort)
-              )
-                model.thinkingEfforts.push(option.thinkingEffort);
-            }
-            return [...models.values()];
-          }, [props.models]);
-          useControl(scope, {
-            kind: "chat",
-            active: true,
-            conversationId: props.conversationId,
-            selectedModel: props.selectedModel,
-            isWorkConversation: props.isTppConversation,
-            catalog: props.models,
-            models,
-            loading: Boolean(props.isLoading),
-            sourceError: props.isError ? "模型目录读取失败" : null,
-            onModelChange: props.onModelChange,
-            onThinkingEffortChange: props.onThinkingEffortChange,
-          });
-          return null;
         }
-        return observe(fn, Observer);
+      });
+      Object.defineProperty(exportsObject, key, {
+        configurable: true,
+        enumerable: true,
+        get: () => wrapped,
+      });
+      native.useScope = wrapped;
+    }, { provides: ["useScope"] });
+
+    for (const [name, brand] of [
+      ["routeScope", "RouteScope"],
+      ["composerScope", "ComposerScope"],
+    ]) {
+      bind(
+        name,
+        brand,
+        (source) => source.includes(`)("${brand}",`),
+        (value) => value?.__scopeBrand === brand,
+        { raw: true },
+      );
+    }
+
+    const subscriptionModule = bind(
+      "useValue",
+      "状态订阅模块",
+      (source) =>
+        source.includes(".createSubscriberStore(") && source.includes(".useSyncExternalStore)"),
+      (_, fn) => fn.length === 3,
+      {
+        use: (items, page) =>
+          page === "dot" ? items.model : page === "chat" && (items.approval || items.links),
       },
-      dotPicker(fn) {
-        function Observer(props) {
-          const scope = native.useScope(native.routeScope);
-          const conversationId = props.conversationId ?? null;
-          const active = props.active && conversationId !== null;
-          const hostId = native.useValue(native.threadHost, conversationId);
-          const key = native.useMemo(
-            () => (active ? { hostId, threadId: conversationId } : null),
-            [active, hostId, conversationId],
-          );
-          const settings = native.useValue(native.threadSettings, key);
-          const model = settings?.model?.trim() || null;
-          const additionalModels = native.useMemo(() => new Set(model ? [model] : []), [model]);
-          const catalog = native.useThreadModels({
-            hostId,
-            enabled: active,
-            additionalAvailableModels: additionalModels,
-          });
-          const models = native.useMemo(
-            () =>
-              (catalog.data?.models ?? []).map((model) => ({
-                slug: model.model,
-                title: model.displayName,
-                thinkingEfforts: model.supportedReasoningEfforts.map(
-                  (effort) => effort.reasoningEffort,
-                ),
-              })),
-            [catalog.data],
-          );
-          useControl(scope, {
-            kind: "dot",
-            active,
-            conversationId,
-            hostId,
-            selectedModel: {
-              slug: model,
-              thinkingEffort: settings?.reasoningEffort,
-            },
-            models,
-            loading: catalog.isPending,
-            sourceError: catalog.error ? String(catalog.error) : null,
-          });
-          return null;
-        }
-        return observe(fn, Observer);
-      },
-      dotController(fn) {
-        return after(fn, (_, controller) => {
-          dotControllers.set(controller.roomId, controller);
-          controller.dispose = after(controller.dispose, () => {
-            if (dotControllers.get(controller.roomId) === controller)
-              dotControllers.delete(controller.roomId);
-          });
-          queueMicrotask(() => pageWindow.dispatchEvent(new pageWindow.Event(CHATGPT_COPY_EVENT)));
-        });
-      },
-      dotHeader(fn, Menu) {
-        return function (props) {
-          const getController = () => dotControllers.get(props.roomId);
-          const controller = native.useSyncExternalStore(
-            subscribeCopy,
-            getController,
-            getController,
-          );
-          const result = fn(props);
-          if (!controller) return result;
-          const copy = native.createElement(
-            native.ErrorBoundary,
-            { key: "checker-next-copy" },
-            native.createElement(DotCopy, { controller }),
-          );
-          let inserted = false;
-          const children = result.props.children.map((child) => {
-            if (child?.props?.actionId !== "orbit-messaging-actions") return child;
-            const group = child.props.children;
-            const actions = group.props.children.flatMap((action) => {
-              if (action?.type !== Menu) return [action];
-              inserted = true;
-              return [action, copy];
-            });
-            return native.cloneElement(child, {}, native.cloneElement(group, {}, ...actions));
-          });
-          return native.createElement(
-            native.Fragment,
-            null,
-            native.cloneElement(result, {}, ...children),
-            !inserted &&
-              native.createElement(
-                native.ErrorBoundary,
-                null,
-                native.createElement(DotCopy, {
-                  controller,
-                  header: true,
-                }),
-              ),
-          );
-        };
-      },
-      dotMessage(fn) {
-        return function (props) {
-          dotMessageContext ??= native.createContext(null);
-          return native.createElement(
-            dotMessageContext.Provider,
-            { value: props.message },
-            native.createElement(fn, props),
-          );
-        };
-      },
-      dotActions(fn) {
-        return function (props) {
-          const message = native.useContext(dotMessageContext);
-          const enabled = native.useSyncExternalStore(
-            subscribeCopy,
-            getCopyEnabled,
-            getCopyEnabled,
-          );
-          const actions = fn(props);
-          if (!message || !enabled) return actions;
-          const copy = native.createElement(
-            native.ErrorBoundary,
-            { key: "checker-next-copy" },
-            native.createElement(CopyButton, {
-              message: true,
-              getText: () => {
-                if (!message.text) throw new Error("消息中没有可复制的正文");
-                return message.text;
-              },
-            }),
-          );
-          return native.cloneElement(
-            actions,
-            {},
-            ...(message.self
-              ? [copy, ...actions.props.children]
-              : [...actions.props.children, copy]),
-          );
-        };
-      },
-      analysis(fn) {
-        return function (props) {
-          return native.createElement(
-            fn,
-            chatgptAutoCollapseEnabled ? { ...props, defaultExpanded: false } : props,
-          );
-        };
-      },
-      turns(fn) {
-        return after(fn, ([props]) => {
-          conversations.set(props.conversationId, {
+    );
+
+    const mapsTurns = (source) =>
+      source.includes("renderedTurns:") && source.includes("isMostRecentTurn:");
+    wrap(
+      "会话轮次模块",
+      mapsTurns,
+      mapsTurns,
+      (fn) =>
+        afterCall(fn, ([props]) => {
+          shared.conversations.set(props.conversationId, {
             id: props.conversationId,
             isWorkConversation: props.isWorkConversation,
             copyReady: props.renderedTurns.length > 0,
             turns: props.isReadOnly || props.isTemporaryChat ? props.renderedTurns : undefined,
           });
-        });
-      },
-      earlyCopyText(item, isImage) {
-        if (!chatgptEarlyActionsEnabled || !item || item.completed || isImage) return "";
-        const text = native.messageText(item);
-        return text.trim() ? text : "";
-      },
-      promptLimit(controller, limit) {
-        composerState(controller.view).limit = limit;
-        return limit;
-      },
-      pasteMode: (event) => pasteModes.get(event) ?? "native",
-      pasteThreshold: (event, threshold) => pasteThreshold(bridge.pasteMode(event), threshold),
-      clipboardThreshold: (view, threshold) =>
-        pasteThreshold(composers.get(view)?.paste?.mode, threshold),
-      paste(props) {
-        const fn = props.handlePaste;
-        props.handlePaste = function (view, ...args) {
-          const state = composers.get(view);
-          if (
-            !state?.handler ||
-            chatgptPasteMode === "native" ||
-            (chatgptPasteMode === "auto" && !native.isPromptTooLong)
-          )
-            return fn.call(this, view, ...args);
-          const paste = { mode: chatgptPasteMode, upload: null };
-          const dispatch = view.dispatch;
-          state.paste = paste;
-          view.dispatch = (transaction) => {
-            if (paste.upload && transaction.docChanged) {
-              const upload = paste.upload;
-              paste.upload = null;
-              if (native.isPromptTooLong(state.limit, transaction.doc.content.size) && upload())
-                return;
-            }
-            dispatch(transaction);
+        }),
+      { page: "chat" },
+    );
+
+    bridge.chatView = (fn) =>
+      function (props) {
+        const result = fn(props);
+        const id = props.conversationId;
+        const conversation = shared.conversations.get(id);
+        native.useLayoutEffect(() => {
+          if (conversation) shared.conversations.set(id, conversation);
+          return () => {
+            if (shared.conversations.get(id) === conversation) shared.conversations.delete(id);
           };
-          try {
-            return fn.call(this, view, ...args);
-          } finally {
-            delete state.paste;
-            view.dispatch = dispatch;
-          }
-        };
-        return props;
+        }, [id, conversation]);
+        const extras =
+          !props.isInlinePreview && !props.workspace && getChatgptPage() === "chat"
+            ? shared.headerExtensions.map((render) => render(id, conversation)).filter(Boolean)
+            : [];
+        return extras.length
+          ? native.createElement(native.Fragment, null, result, ...extras)
+          : result;
+      };
+
+    const pageModule = patchSource(
+      "会话页面模块",
+      (source) => source.includes("ChatGptConversationPage:"),
+      (page) => {
+        const viewName = declared(page, "会话页面", (source) =>
+          /\{[^{}]*\bisInlinePreview:[^{}]*\}=[\w$]+/.test(source),
+        );
+        const viewSource = declarations(page)[viewName].toString();
+        const serverIds = new Set(
+          [...viewSource.matchAll(/serverConversationId:([\w$]+)/g)].map((match) => match[1]),
+        );
+        const selector = single(
+          [
+            ...new Set(
+              [...serverIds].flatMap((serverId) =>
+                [
+                  ...viewSource.matchAll(
+                    new RegExp(
+                      `(?<![\\w$.])${RegExp.escape(serverId)}=\\(0,[\\w$]+\\.[\\w$]+\\)\\(([\\w$]+\\.[\\w$]+),[\\w$]+\\)`,
+                      "g",
+                    ),
+                  ),
+                ].map((match) => match[1]),
+              ),
+            ),
+          ],
+          "会话 ID 状态",
+        );
+        bindModuleRef("serverId", imported(page.source, selector, "会话 ID 状态导入"));
+        append(page, `${viewName}=${api}.chatView(${viewName});`);
       },
-      pasteHandler(controller, fn) {
-        const state = composerState(controller.view);
-        const handler = (event) => {
-          const paste = state.paste;
-          if (!paste) return fn(event);
-          pasteModes.set(event, paste.mode);
-          if (paste.mode === "auto") {
-            paste.upload = () => fn(event);
-            return false;
-          }
-          return fn(event);
-        };
-        state.handler = handler;
-        return handler;
+      { page: "chat" },
+    );
+
+    let contentSource;
+    const contentModule = hook(
+      "会话内容模块",
+      (source) => {
+        const matched =
+          source.includes("context_truncation_continuation:") &&
+          source.includes("getRenderTelemetry:") &&
+          source.includes("isStreaming:(0,");
+        if (matched) contentSource = source;
+        return matched;
       },
-      removePasteHandler(controller, handler) {
-        controller.removePastedTextHandler(handler);
-        const state = composers.get(controller.view);
-        if (state?.handler === handler) delete state.handler;
-      },
-      messageActions(fn) {
-        return function (props) {
-          useEarlyActions();
-          return fn(props);
-        };
-      },
-      actionRow(props) {
-        const enabled = useEarlyActions();
-        return native.createElement(native.actionRow, {
-          ...props,
-          alwaysShowActions: props.alwaysShowActions || enabled,
-        });
-      },
-      turnActions(fn, getActions) {
-        const containsActions = (node) =>
-          node?.type === getActions() ||
-          (node?.type === native.Fragment && [node.props.children].flat().some(containsActions));
-        return bridge.messageActions(function (props) {
-          const result = fn(props);
-          if (
-            !chatgptEarlyActionsEnabled ||
-            !AssistantInfo ||
-            !result ||
-            props.turnActions !== undefined ||
-            result.props.children.some(containsActions)
-          )
-            return result;
-          return native.cloneElement(result, {
-            children: [
-              ...result.props.children,
-              native.createElement(
-                native.ErrorBoundary,
-                { key: "message-info" },
-                native.createElement(AssistantInfo, {
-                  conversationId: props.conversationId,
-                  messageIds: props.turn.messageIds,
-                  standalone: true,
-                }),
+      (exportsObject) => {
+        const [, render] = findExport(
+          exportsObject,
+          "会话内容接口",
+          matchFunction(
+            (source) =>
+              source.includes("context_truncation_continuation:") &&
+              source.includes("getRenderTelemetry:"),
+          ),
+        );
+        native.turns = render;
+        const fnSource = render.toString();
+        const imports = Object.fromEntries(
+          [...contentSource.matchAll(/([\w$]+)=[\w$]+\("([^"]+)"\)/g)].map((match) => [
+            match[1],
+            match[2],
+          ]),
+        );
+        for (const [name, field] of [
+          ["currentNode", "current_node"],
+          ["mapping", "mapping"],
+        ]) {
+          const value = single(
+            [...fnSource.matchAll(new RegExp(`${field}:([\\w$]+)`, "g"))],
+            field,
+          )[1];
+          const reference = single(
+            [
+              ...fnSource.matchAll(
+                new RegExp(
+                  `(?<![\\w$.])${RegExp.escape(value)}=[\\w$]+\\(([\\w$]+)\\.([\\w$]+),[\\w$]+\\)`,
+                  "g",
+                ),
               ),
             ],
-          });
-        });
-      },
-      hasMessageActions(item, images) {
-        return (
-          chatgptEarlyActionsEnabled &&
-          (item?.completed === true ||
-            images.some((image) => image.src != null) ||
-            native.messageText(item).trim().length > 0)
+            name,
+          );
+          bindModuleRef(name, [imports[reference[1]], reference[2]]);
+        }
+        const status = single(
+          [
+            ...fnSource.matchAll(
+              /isStreaming:\(0,[\w$]+\.[\w$]+\)\([\w$]+\(([\w$]+)\.([\w$]+),[\w$]+\)\)/g,
+            ),
+          ],
+          "响应状态接口",
         );
+        bindModuleRef("status", [imports[status[1]], status[2]]);
       },
-      branchMenu(fn, branch) {
+      {
+        page: "chat",
+        use: (items) => items.copy || items.raw || items.details || items.info || items.approval,
+        provides: ["turns", "currentNode", "mapping", "status"],
+      },
+    );
+
+    {
+      const { location } = pageWindow;
+      const origins = new Map();
+      const customModels = new Map();
+      const controls = new Set();
+      let homeOrigin;
+      let scheduled = false;
+      let lastState;
+
+      const activeControl = () =>
+        [...controls].findLast(
+          (control) =>
+            control.active &&
+            control.route.pathname === location.pathname &&
+            (control.route.search ?? "") === location.search,
+        );
+      const scheduleState = () => {
+        if (scheduled) return;
+        scheduled = true;
+        queueMicrotask(() => {
+          scheduled = false;
+          const active = activeControl();
+          const isDot = active?.kind === "dot";
+          const model = active?.selectedModel;
+          const state = {
+            ready: true,
+            pathname: location.pathname,
+            search: location.search,
+            available: Boolean(
+              active && !active.loading && (isDot || (model?.slug && active.onModelChange)),
+            ),
+            loading: active?.loading ?? true,
+            origin: isDot ? "dot" : active?.isWorkConversation ? "work" : "chat",
+            model: model?.slug?.trim() || null,
+            thinkingEffort: model?.thinkingEffort ?? null,
+            models: active?.models ?? [],
+            error: active?.error ?? active?.sourceError ?? null,
+          };
+          const serialized = JSON.stringify(state);
+          if (serialized === lastState) return;
+          lastState = serialized;
+          pageWindow.dispatchEvent(
+            new pageWindow.CustomEvent(CHATGPT_RUNTIME_MODEL_STATE_EVENT, { detail: state }),
+          );
+        });
+      };
+      const useControl = (scope, value) => {
+        const control = native.useRef({}).current;
+        const route = scope.getOwnValue(native.routeScope);
+        native.useLayoutEffect(() => {
+          if (control.route !== route || control.conversationId !== value.conversationId) {
+            control.error = null;
+          }
+          Object.assign(control, value, { scope, route });
+          controls.add(control);
+          scheduleState();
+          return () => {
+            controls.delete(control);
+            scheduleState();
+          };
+        }, [control, scope, route, value]);
+      };
+      const applyOrigin = (conversation) => {
+        const origin = origins.get(conversation?.conversation_id);
+        return origin === undefined
+          ? conversation
+          : { ...conversation, conversation_origin: origin };
+      };
+      const modelOptions = (data) => [
+        ...(data?.options ?? []),
+        ...(data?.internalOptions ?? []),
+        ...(data?.versionOptions?.flatMap((version) => version.options) ?? []),
+      ];
+      const extendModels = (data) => {
+        if (!data || customModels.size === 0) return data;
+        let modelConfigBySlug = data.modelConfigBySlug;
+        let internalOptions = data.internalOptions;
+        const options = modelOptions(data);
+        for (const [slug, efforts] of customModels) {
+          const model = modelConfigBySlug?.[slug] ?? { title: slug };
+          const additions = [...efforts].filter(
+            (effort) =>
+              effort !== null &&
+              !model.thinkingEfforts?.some((item) => item.thinking_effort === effort),
+          );
+          if (!modelConfigBySlug?.[slug] || additions.length) {
+            if (modelConfigBySlug === data.modelConfigBySlug) {
+              modelConfigBySlug = { ...modelConfigBySlug };
+            }
+            modelConfigBySlug[slug] = additions.length
+              ? {
+                  ...model,
+                  thinkingEfforts: [
+                    ...(model.thinkingEfforts ?? []),
+                    ...additions.map((thinking_effort) => ({ thinking_effort })),
+                  ],
+                }
+              : model;
+          }
+          for (const thinkingEffort of efforts) {
+            if (
+              options.some(
+                (option) =>
+                  option.slug === slug && (option.thinkingEffort ?? null) === thinkingEffort,
+              )
+            ) {
+              continue;
+            }
+            const option = options.find((item) => item.slug === slug);
+            const title = model.title ?? option?.modelTitle ?? slug;
+            if (internalOptions === data.internalOptions) {
+              internalOptions = [...(internalOptions ?? [])];
+            }
+            internalOptions.push({
+              ...option,
+              slug,
+              thinkingEffort,
+              title: thinkingEffort ?? title,
+              modelTitle: title,
+              selectedLabel: thinkingEffort === null ? title : `${title} ${thinkingEffort}`,
+            });
+          }
+        }
+        return modelConfigBySlug === data.modelConfigBySlug &&
+          internalOptions === data.internalOptions
+          ? data
+          : { ...data, modelConfigBySlug, internalOptions };
+      };
+
+      bridge.allows = (slug) => customModels.has(slug);
+      bridge.homeOrigin = () => homeOrigin;
+      bridge.conversation = (fn) =>
+        function (scope, conversation, ...args) {
+          const origin = origins.get(conversation.conversationId);
+          return fn(
+            scope,
+            origin === undefined ? conversation : { ...conversation, conversationOrigin: origin },
+            ...args,
+          );
+        };
+
+      const modelPicker = (source) =>
+        [...source.matchAll(/\{([^{}]*\bonThinkingEffortChange:[^{}]*)\}=[\w$]+/g)].some(
+          ([, props]) =>
+            ["models:", "selectedModel:", "onModelChange:", "isTppConversation:"].every(
+              (property) => props.includes(property),
+            ),
+        );
+      wrap(
+        "模型控件模块",
+        modelPicker,
+        modelPicker,
+        (fn) => {
+          function Observer(props) {
+            const scope = native.useScope(native.composerScope);
+            const models = native.useMemo(() => {
+              const catalog = new Map();
+              for (const [slug, model] of Object.entries(props.models?.modelConfigBySlug ?? {})) {
+                catalog.set(slug, {
+                  slug,
+                  title: model.title ?? slug,
+                  thinkingEfforts: (model.thinkingEfforts ?? []).map(
+                    (effort) => effort.thinking_effort,
+                  ),
+                });
+              }
+              for (const option of modelOptions(props.models)) {
+                let model = catalog.get(option.slug);
+                if (!model) {
+                  model = {
+                    slug: option.slug,
+                    title: option.modelTitle ?? option.title ?? option.slug,
+                    thinkingEfforts: [],
+                  };
+                  catalog.set(option.slug, model);
+                }
+                if (
+                  option.thinkingEffort != null &&
+                  !model.thinkingEfforts.includes(option.thinkingEffort)
+                ) {
+                  model.thinkingEfforts.push(option.thinkingEffort);
+                }
+              }
+              return [...catalog.values()];
+            }, [props.models]);
+            useControl(scope, {
+              kind: "chat",
+              active: true,
+              conversationId: props.conversationId,
+              selectedModel: props.selectedModel,
+              isWorkConversation: props.isTppConversation,
+              catalog: props.models,
+              models,
+              loading: Boolean(props.isLoading),
+              sourceError: props.isError ? "模型目录读取失败" : null,
+              onModelChange: props.onModelChange,
+              onThinkingEffortChange: props.onThinkingEffortChange,
+            });
+            return null;
+          }
+          return observeComponent(fn, Observer);
+        },
+        { after: [scopeModule] },
+      );
+
+      const threadSettingsPattern = /([\w$]+)=\(0,[\w$]+\.[\w$]+\)\("modelSettings"\)/;
+      let threadStateSource;
+      hook(
+        "任务模型状态模块",
+        (source) => {
+          const matched = threadSettingsPattern.test(source);
+          if (matched) threadStateSource = source;
+          return matched;
+        },
+        (exportsObject) => {
+          const settings = threadStateSource.match(threadSettingsPattern)[1];
+          const host = single(
+            [
+              ...threadStateSource.matchAll(
+                new RegExp(
+                  `${RegExp.escape(settings)},\\{hostId:[^{}]*?\\(([\\w$.]+),[\\w$]+\\),threadId:`,
+                  "g",
+                ),
+              ),
+            ],
+            "任务宿主状态",
+          )[1];
+          const getters = Object.entries(parseExportGetters(threadStateSource));
+          for (const [name, symbol] of [
+            ["threadHost", host],
+            ["threadSettings", settings],
+          ]) {
+            const [exportName] = single(
+              getters.filter(([, value]) => value === symbol),
+              `${name} 原生导出`,
+            );
+            native[name] = exportsObject[exportName];
+          }
+        },
+        { page: "dot", provides: ["threadHost", "threadSettings"] },
+      );
+
+      bind(
+        "threadClient",
+        "任务客户端模块",
+        (source) =>
+          source.includes(".forHost(") &&
+          source.includes(".rpc.dup()") &&
+          source.includes(".onRpcBroken("),
+        (source) => source.includes(".forHost(") && source.includes(".rpc.dup()"),
+        { page: "dot" },
+      );
+
+      bind(
+        "useThreadModels",
+        "任务模型目录模块",
+        (source) => source.includes('"model/list"') && source.includes("additionalAvailableModels"),
+        (source) =>
+          source.includes("additionalAvailableModels") &&
+          source.includes(".hostId") &&
+          source.includes(".enabled"),
+        { page: "dot" },
+      );
+
+      wrap(
+        "Dot 会话模块",
+        (source) => source.includes("AeonMessagingRoomView:"),
+        "AeonMessagingRoomView",
+        (fn) => {
+          function Observer(props) {
+            const scope = native.useScope(native.routeScope);
+            const conversationId = props.conversationId ?? null;
+            const active = props.active && conversationId !== null;
+            const hostId = native.useValue(native.threadHost, conversationId);
+            const key = native.useMemo(
+              () => (active ? { hostId, threadId: conversationId } : null),
+              [active, hostId, conversationId],
+            );
+            const settings = native.useValue(native.threadSettings, key);
+            const model = settings?.model?.trim() || null;
+            const additionalModels = native.useMemo(() => new Set(model ? [model] : []), [model]);
+            const catalog = native.useThreadModels({
+              hostId,
+              enabled: active,
+              additionalAvailableModels: additionalModels,
+            });
+            const models = native.useMemo(
+              () =>
+                (catalog.data?.models ?? []).map((item) => ({
+                  slug: item.model,
+                  title: item.displayName,
+                  thinkingEfforts: item.supportedReasoningEfforts.map(
+                    (effort) => effort.reasoningEffort,
+                  ),
+                })),
+              [catalog.data],
+            );
+            useControl(scope, {
+              kind: "dot",
+              active,
+              conversationId,
+              hostId,
+              selectedModel: {
+                slug: model,
+                thinkingEffort: settings?.reasoningEffort,
+              },
+              models,
+              loading: catalog.isPending,
+              sourceError: catalog.error ? String(catalog.error) : null,
+            });
+            return null;
+          }
+          return observeComponent(fn, Observer);
+        },
+        { page: "dot", after: [scopeModule, subscriptionModule] },
+      );
+
+      const conversationOrigin =
+        /function(?: [\w$]+)?\([\w$]+,[\w$]+,([\w$]+)\)\{[^{}]*\{[^{}]*conversationOrigin:\1\?\?null\}/;
+      bind(
+        "setOrigin",
+        "会话状态模块",
+        (source) => conversationOrigin.test(source),
+        (source) => conversationOrigin.test(source),
+      );
+
+      const conversationStore = /\.set\([\w$.]+,[\w$.]+,[\w$]+\.conversationOrigin\)/;
+      patchSource(
+        "会话存储模块",
+        (source) => conversationStore.test(source),
+        (conversation) => {
+          const store = declared(conversation, "会话存储接口", (source) =>
+            conversationStore.test(source),
+          );
+          append(conversation, `${store}=${api}.conversation(${store});`);
+        },
+      );
+
+      wrap(
+        "会话查询模块",
+        (source) =>
+          source.includes('queryKey:["chatgpt-conversation",') &&
+          source.includes('queryKey:["chatgpt-shared-conversation",'),
+        (source) => source.includes('queryKey:["chatgpt-conversation",'),
+        (fn) =>
+          function (...args) {
+            const query = fn.apply(this, args);
+            return {
+              ...query,
+              queryFn: async (...queryArgs) => applyOrigin(await query.queryFn(...queryArgs)),
+            };
+          },
+      );
+
+      patchSource(
+        "首页模式模块",
+        (source) =>
+          source.includes('"codex_composer_mode"') &&
+          source.includes('"oai-chat-surface-mode"') &&
+          source.includes("persistedMode:"),
+        (home) => {
+          const setHomeName = declared(
+            home,
+            "首页模式接口",
+            (source) => source.includes('"chat"===') && source.includes(".set("),
+          );
+          const homeSource = declarations(home)[setHomeName].toString();
+          const homeGuard = single(
+            [...homeSource.matchAll(/"chat"===([\w$]+)&&([\w$]+)\.get\(([\w$.]+)\)\|\|/g)],
+            "首页模式选择条件",
+          );
+          replace(
+            home,
+            homeSource,
+            homeSource.replace(
+              homeGuard[0],
+              `${api}.homeOrigin()!=="chat"&&"chat"===${homeGuard[1]}&&${homeGuard[2]}.get(${homeGuard[3]})||`,
+            ),
+          );
+          const resolveHomeName = declared(
+            home,
+            "首页模式解析接口",
+            (source) =>
+              source.includes("persistedMode:") && source.includes("workOnlyModeEnabled:"),
+          );
+          const resolveSource = declarations(home)[resolveHomeName].toString();
+          const parameter = single(
+            [...resolveSource.matchAll(/^function(?: [\w$]+)?\(([\w$]+)\)\{/g)],
+            "首页模式参数",
+          )[1];
+          replace(
+            home,
+            resolveSource,
+            resolveSource.replace(
+              "{",
+              `{if(${api}.homeOrigin()==="chat")${parameter}={...${parameter},workOnlyModeEnabled:false};`,
+            ),
+          );
+        },
+        {
+          onExports(exportsObject) {
+            const [, setHome] = findExport(
+              exportsObject,
+              "首页模式接口",
+              matchFunction((source) => source.includes('"chat"===') && source.includes(".set(")),
+            );
+            native.setHome = setHome;
+          },
+          provides: ["setHome"],
+        },
+      );
+
+      hook(
+        "模型解析模块",
+        (source) =>
+          source.includes("workspace_model_policy") && source.includes("modelConfigBySlug"),
+        (exportsObject) => {
+          wrapExport(
+            exportsObject,
+            "模型目录解析接口",
+            (source) =>
+              source.includes("modelConfigBySlug:") &&
+              source.includes("internalOptions:") &&
+              source.includes("workspaceModelPolicy:"),
+            (fn) =>
+              function (...args) {
+                return extendModels(fn.apply(this, args));
+              },
+          );
+          const [, resolveModel] = findExport(
+            exportsObject,
+            "模型选项解析接口",
+            matchFunction((source) =>
+              /defaultThinkingEffortByModelSlug\?\.\[[\w$]+\.slug\]/.test(source),
+            ),
+          );
+          const [, modelVersion] = findExport(
+            exportsObject,
+            "模型版本解析接口",
+            matchFunction(
+              (source) =>
+                source.includes("versionOptions?.find") && source.includes(".slugs.includes("),
+            ),
+          );
+          native.resolveModel = resolveModel;
+          native.modelVersion = modelVersion;
+        },
+        { provides: ["resolveModel", "modelVersion"] },
+      );
+
+      wrap(
+        "模型额度模块",
+        (source) => source.includes("using_default_model_slug") && source.includes("model_slug==="),
+        (source) => source.includes("using_default_model_slug") && source.includes("versionId:"),
+        (fn) =>
+          function (catalog, model, ...rest) {
+            return bridge.allows(model?.slug) ? model : fn.call(this, catalog, model, ...rest);
+          },
+      );
+
+      pageWindow.addEventListener(CHATGPT_RUNTIME_MODEL_REQUEST_EVENT, () => {
+        lastState = undefined;
+        scheduleState();
+      });
+      pageWindow.addEventListener(CHATGPT_RUNTIME_MODEL_SET_EVENT, async (event) => {
+        const active = activeControl();
+        const conversationId = active?.conversationId;
+        try {
+          const detail = event.detail;
+          if (active) active.error = null;
+          scheduleState();
+          if (!active) throw new Error("当前页面的模型控件尚未载入");
+          if (active.kind === "dot") {
+            const settings = {};
+            if (typeof detail.model === "string" && detail.model) settings.model = detail.model;
+            if (Object.hasOwn(detail, "thinkingEffort")) settings.effort = detail.thinkingEffort;
+            if (Object.keys(settings).length === 0) return;
+            const applied = await native
+              .threadClient(active.scope, active.hostId)
+              .updateThreadSettingsForNextTurn(active.conversationId, settings);
+            if (!applied) throw new Error("线程模型设置未应用");
+            return;
+          }
+          if (detail.origin === "chat" || detail.origin === "work") {
+            const conversation = shared.conversations.get(conversationId);
+            if (getChatgptPage() === "chat") {
+              if (!conversation || !shared.appScope) throw new Error("当前会话状态尚未载入");
+              const origin = detail.origin === "work" ? "tpp" : null;
+              origins.set(conversation.id, origin);
+              const serverId = shared.appScope.get(native.serverId, conversation.id);
+              if (serverId) origins.set(serverId, origin);
+              native.setOrigin(shared.appScope, conversation.id, origin);
+              shared.appScope.queryClient.setQueryData(
+                ["chatgpt-conversation", serverId ?? conversation.id],
+                applyOrigin,
+              );
+            } else {
+              if (shared.homeScope?.pathname !== location.pathname) {
+                throw new Error("新会话状态尚未载入");
+              }
+              homeOrigin = detail.origin;
+              native.setHome(shared.homeScope.scope, detail.origin);
+            }
+          }
+          let model;
+          if (typeof detail.model === "string" && detail.model) {
+            const option = native.resolveModel(active.catalog, {
+              slug: detail.model,
+              thinkingEffort: null,
+            });
+            model = {
+              slug: detail.model,
+              thinkingEffort:
+                active.catalog?.defaultThinkingEffortByModelSlug?.[detail.model] ??
+                option?.thinkingEffort ??
+                null,
+              versionId: native.modelVersion(active.catalog, detail.model),
+            };
+          }
+          if (Object.hasOwn(detail, "thinkingEffort")) {
+            model = {
+              ...(model ?? active.selectedModel),
+              thinkingEffort: detail.thinkingEffort,
+            };
+          }
+          if (model) {
+            let efforts = customModels.get(model.slug);
+            if (!efforts) {
+              efforts = new Set();
+              customModels.set(model.slug, efforts);
+            }
+            const effort = model.thinkingEffort ?? null;
+            if (!efforts.has(effort)) {
+              efforts.add(effort);
+              active.scope.queryClient.setQueriesData(
+                {
+                  predicate: ({ queryKey }) =>
+                    ["chatgpt-models", "chatgpt-tpp-models"].includes(queryKey[0]),
+                },
+                (data) => {
+                  const extended = extendModels(data);
+                  return extended === data ? undefined : extended;
+                },
+              );
+            }
+            if (
+              !detail.model &&
+              Object.hasOwn(detail, "thinkingEffort") &&
+              active.onThinkingEffortChange
+            ) {
+              await active.onThinkingEffortChange(detail.thinkingEffort);
+            } else await active.onModelChange(model);
+          }
+          scheduleState();
+        } catch (error) {
+          if (active && activeControl() === active && active.conversationId === conversationId) {
+            active.error = String(error);
+            scheduleState();
+          } else reportChatgptOperationFailure("切换模型", error);
+        }
+      });
+      pageWindow.navigation.addEventListener("currententrychange", scheduleState);
+    }
+
+    {
+      const usesLinks = (items) => items.links;
+      const useNewTab = createStoreHook(CHATGPT_NEW_TAB_EVENT, () => chatgptNewTabEnabled);
+      const sidebarHref = (props) => {
+        if (props["data-checker-next-href"]) return props["data-checker-next-href"];
+        if (props.animatedIcon === "sidebar-new-chat") return "/";
+        if (props.animatedIcon === "sidebar-projects") return "/projects";
+        const destination = props.destinationId ?? props["data-sidebar-destination"];
+        if (!destination) return;
+        const prefix = "builtin:orbit:";
+        if (destination.startsWith(prefix)) {
+          return native.dotHref?.(destination.slice(prefix.length));
+        }
+        const routes = native.sidebarRoutes;
+        if (routes) {
+          return Object.values(routes).find((route) => route.destinationId === destination)?.path;
+        }
+      };
+      const sidebarClick = (onClick) => (event) => {
+        if (
+          event.defaultPrevented ||
+          event.button !== 0 ||
+          event.metaKey ||
+          event.ctrlKey ||
+          event.shiftKey ||
+          event.altKey
+        ) {
+          return;
+        }
+        try {
+          onClick(event);
+        } finally {
+          event.preventDefault();
+        }
+      };
+
+      bridge.projectHref = (id) => native.projectHref?.(id);
+      bridge.branchMenu = (fn, branch) => {
         function Branch({ href, ...props }) {
           const result = branch(props);
           const link = (item) =>
@@ -1349,313 +1855,527 @@
             ),
           });
         };
-      },
-      chatView(fn) {
-        return function (props) {
-          const result = fn(props);
-          const id = props.conversationId;
-          const conversation = conversations.get(id);
-          native.useLayoutEffect(() => {
-            if (conversation) conversations.set(id, conversation);
-            return () => {
-              if (conversations.get(id) === conversation) conversations.delete(id);
-            };
-          }, [id, conversation]);
-          return native.createElement(
-            native.Fragment,
-            null,
-            result,
-            !props.isInlinePreview &&
-              !props.workspace &&
-              getChatgptPage() === "chat" &&
-              native.createElement(CopyHeader, {
-                allowsThreadContentOverlap: !conversation?.isWorkConversation,
-                disabled: !conversation?.copyReady,
-                getText: () =>
-                  formatChatgptConversation(bridge.getTurns(id, chatgptCopyDetailsEnabled), id),
-              }),
-          );
-        };
-      },
-      conversation(fn) {
-        return function (scope, conversation, ...args) {
-          const origin = origins.get(conversation.conversationId);
-          return fn(
-            scope,
-            origin === undefined ? conversation : { ...conversation, conversationOrigin: origin },
-            ...args,
-          );
-        };
-      },
-      query(fn) {
-        function wrapped(...args) {
-          const query = fn(...args);
-          return {
-            ...query,
-            queryFn: async (...args) => applyOrigin(await query.queryFn(...args)),
-          };
-        }
-        return wrapped;
-      },
-      models(fn) {
-        return function (...args) {
-          return extendModels(fn.apply(this, args));
-        };
-      },
-      message(fn, assistant = false) {
-        const MessageId = assistant ? native.createContext(null) : null;
-        function MessageInfo(props) {
-          const scope = appScope;
-          const { conversationId } = props;
-          const item = props.item;
-          const id = assistant
-            ? native.useContext(MessageId)
-            : (item.latestMessageId ?? item.serverMessageId ?? item.messageId);
-          const subscribe = native.useCallback(
-            (listener) => {
-              const stop = scope.watch((scope) => {
-                scope.get(native.mapping, conversationId);
-                listener();
-              });
-              pageWindow.addEventListener(CHATGPT_MESSAGE_INFO_EVENT, listener);
-              return () => {
-                stop();
-                pageWindow.removeEventListener(CHATGPT_MESSAGE_INFO_EVENT, listener);
-              };
-            },
-            [scope, conversationId],
-          );
-          const snapshot = () => {
-            if (!chatgptMessageInfoEnabled) return null;
-            const mapping = scope.get(native.mapping, conversationId);
-            const target =
-              id ??
-              props.messageIds?.findLast((id) => {
-                const message = mapping?.[id]?.message;
-                return (
-                  message?.author.role === "assistant" &&
-                  message.metadata?.is_visually_hidden_from_conversation !== true
-                );
-              });
-            const message = mapping?.[target]?.message;
-            const metadata = message?.metadata ?? {};
-            return JSON.stringify([
-              message?.create_time ?? null,
-              assistant ? (metadata.resolved_model_slug ?? metadata.model_slug ?? null) : null,
-              assistant ? (metadata.thinking_effort ?? null) : null,
-              assistant ? (metadata.default_model_slug ?? metadata.model_slug ?? null) : null,
-            ]);
-          };
-          const data = native.useSyncExternalStore(subscribe, snapshot, snapshot);
-          const [created, model, effort, requested] = data === null ? [] : JSON.parse(data);
-          const time = created == null ? null : created * 1000;
-          if (time === null && !model && !effort)
-            return assistant ? null : native.createElement(fn, props);
-          if (!assistant)
-            return native.createElement(fn, {
-              ...props,
-              item: { ...item, sentAtMs: time },
+      };
+
+      const navItem = (source) =>
+        source.includes("excludeFromNavigation:") &&
+        source.includes('"data-sidebar-destination":') &&
+        source.includes("animatedIcon:");
+      wrap(
+        "侧栏导航组件模块",
+        navItem,
+        navItem,
+        (fn) =>
+          function (props) {
+            const enabled = useNewTab();
+            const to =
+              enabled &&
+              props.to == null &&
+              !props.disabled &&
+              props.interactive !== false &&
+              String(props["aria-disabled"]) !== "true" &&
+              sidebarHref(props);
+            return native.createElement(
+              fn,
+              to
+                ? {
+                    ...props,
+                    to,
+                    onClick: props.onClick ? sidebarClick(props.onClick) : undefined,
+                  }
+                : props,
+            );
+          },
+        { use: usesLinks, after: [reactModule] },
+      );
+
+      wrap(
+        "侧栏行组件模块",
+        (source) =>
+          source.includes("hasNavigationLink:") && source.includes("data-sidebar-cycle-item"),
+        (source) => source.includes("hasNavigationLink:"),
+        (fn) =>
+          function (props) {
+            const enabled = useNewTab();
+            const href =
+              enabled && !props.hasNavigationLink && !props.isDisabled && sidebarHref(props);
+            if (!href) return native.createElement(fn, props);
+            const [content, ...actions] = props.children;
+            return native.createElement(
+              fn,
+              { ...props, hasNavigationLink: true },
+              native.createElement(
+                "a",
+                {
+                  href,
+                  draggable: false,
+                  "data-interactive-row-link": true,
+                  "aria-label": props["aria-label"],
+                  "aria-labelledby": props["aria-labelledby"],
+                  "aria-current": props.isActive ? "page" : undefined,
+                  className:
+                    "flex min-w-0 flex-1 before:pointer-events-auto before:absolute before:inset-0 before:-z-10 before:rounded-[inherit] focus-visible:before:outline focus-visible:before:outline-2 focus-visible:before:outline-offset-[-2px] focus-visible:before:outline-ring",
+                },
+                content,
+              ),
+              ...actions,
+            );
+          },
+        { use: usesLinks, after: [reactModule] },
+      );
+
+      const sidebarButtonPattern = /let ([\w$]+)=[\w$]+=>\{let\{type:/;
+      wrap(
+        "侧栏按钮链接模块",
+        (source) => sidebarButtonPattern.test(source) && source.includes('"data-uniform"'),
+        (source) => source.includes('"data-uniform"') && source.includes("type:"),
+        (fn) =>
+          function (props) {
+            const enabled = useNewTab();
+            const button = fn(props);
+            const href = enabled && !button.props.disabled && sidebarHref(props);
+            if (!href) return button;
+            const attributes = { ...button.props };
+            delete attributes.type;
+            delete attributes.disabled;
+            return native.createElement("a", {
+              ...attributes,
+              href,
+              onClick: attributes.onClick ? sidebarClick(attributes.onClick) : undefined,
             });
-          const title = [
-            time === null ? null : formatAbsoluteTime(time),
-            model ? `响应模型：${model}` : null,
-            requested && requested !== model ? `请求模型：${requested}` : null,
-            effort ? `思考强度：${effort}` : null,
-          ]
-            .filter(Boolean)
-            .join("\n");
-          const info = native.createElement(
-            "span",
-            {
-              className: "ms-2 flex min-w-0 max-w-full items-center gap-2 text-xs text-tertiary",
-              "data-checker-message-info": "",
-              title,
-            },
-            model ? native.createElement("span", { className: "truncate" }, model) : null,
-            effort ? native.createElement("span", { className: "shrink-0" }, effort) : null,
-            time === null
-              ? null
-              : native.createElement(native.messageTime, {
-                  className: "shrink-0",
-                  sentAtMs: time,
-                  title,
-                }),
-          );
-          return props.standalone
-            ? native.createElement(native.actionRow, {
-                actionRowRef: props.actionRowRef,
-                tooltipSide: "bottom",
-                alwaysShowActions: true,
-                beforeOverflowActions: info,
-              })
-            : info;
-        }
-        if (assistant) AssistantInfo = MessageInfo;
-        return function (props) {
-          if (assistant) {
-            const result = fn({
-              ...props,
-              sourcesAction: native.createElement(
-                native.Fragment,
-                null,
-                props.sourcesAction,
-                native.createElement(
-                  native.ErrorBoundary,
-                  null,
-                  native.createElement(MessageInfo, {
-                    conversationId: props.conversationId,
-                    messageIds: props.favoriteSourceMessageIds,
-                  }),
+          },
+        { use: usesLinks, after: [reactModule] },
+      );
+
+      const sidebarFeatures = (source) =>
+        source.includes("availableDestinations:") &&
+        /onRestore:(?:[\w$]+|\([\w$,]*\))=>/.test(source);
+      patchSource(
+        "侧栏路由模块",
+        sidebarFeatures,
+        (routes) => {
+          const table = single(
+            [
+              ...new Set(
+                Array.from(
+                  routes.source.matchAll(/([\w$]+\.[\w$]+)\.home\.destinationId\b/g),
+                  (match) => match[1],
                 ),
               ),
-            });
-            return native.createElement(
-              MessageId.Provider,
-              {
-                value:
-                  result?.props.messageId ??
-                  props.assistantItem?.latestMessageId ??
-                  props.assistantItem?.messageId,
-              },
-              result ??
-                (chatgptEarlyActionsEnabled && native.actionRow
-                  ? native.createElement(
-                      native.ErrorBoundary,
-                      null,
-                      native.createElement(MessageInfo, {
-                        conversationId: props.conversationId,
-                        messageIds: props.favoriteSourceMessageIds,
-                        actionRowRef: props.actionRowRef,
-                        standalone: true,
-                      }),
-                    )
-                  : null),
-            );
-          }
-          const message = native.createElement(fn, props);
-          return props.item?.type === "user-message"
-            ? native.createElement(
-                native.ErrorBoundary,
-                { fallback: message },
-                native.createElement(MessageInfo, props),
-              )
-            : message;
-        };
-      },
-      timeFormat(fn) {
-        return function (props) {
-          const { intl } = props;
-          return fn({
-            ...props,
-            intl: {
-              ...intl,
-              formatDate: (value, options) =>
-                intl.formatDate(value, {
-                  ...options,
-                  timeZone: intl.timeZone,
-                }),
-            },
-          });
-        };
-      },
-      time(fn) {
-        return function (props) {
-          const result = fn(props);
-          return result
-            ? native.cloneElement(result, {
-                title: props.title ?? formatAbsoluteTime(props.sentAtMs),
-              })
-            : result;
-        };
-      },
-      approval(fn) {
-        const subscribe = (listener) => {
-          pageWindow.addEventListener(CHATGPT_APPROVAL_EVENT, listener);
-          return () => pageWindow.removeEventListener(CHATGPT_APPROVAL_EVENT, listener);
-        };
-        const getEnabled = () => chatgptApprovalEnabled;
-        return function (props) {
-          const enabled = native.useSyncExternalStore(subscribe, getEnabled, getEnabled);
-          const item = native.useMemo(() => {
-            if (!enabled) return props.item;
-            const request = props.item.request;
-            const body = request?.body;
-            const actions = body?.actions ?? [];
-            const action = actions.find(
-              (action) => action.name !== "approve_for_me" && (action.allow_once ?? action.allow),
-            );
-            const allow = action?.allow_once ?? action?.allow;
-            if (allow?.target_message_id == null) return props.item;
-            const elicitation = body.codex_mcp_elicitation;
-            return {
-              ...props.item,
-              allowTargetMessageId: allow.target_message_id,
-              request: {
-                ...request,
-                body: {
-                  ...body,
-                  actions: [
-                    {
-                      ...action,
-                      name: "allow_once",
-                      allow,
-                      split_action_options: [],
-                    },
-                  ],
-                  codex_mcp_elicitation:
-                    elicitation == null
-                      ? elicitation
-                      : {
-                          ...elicitation,
-                          approval: { persist: [] },
-                        },
-                },
-              },
-            };
-          }, [props.item, enabled]);
-          const card = fn(item === props.item ? props : { ...props, item });
-          const target = item === props.item ? null : item.allowTargetMessageId;
-          const status = native.useValue(
-            target == null ? null : native.status,
-            props.conversationId,
+            ],
+            "侧栏路由表",
           );
-          const attempted = native.useRef(null);
-          const actions = target == null ? null : card.props.actions;
-          const automatic =
-            target != null && status != null && status !== "error" && !actions.approveDisabled;
-          const hidden = automatic && (attempted.current !== target || actions.isLoading);
-          native.useEffect(() => {
-            if (
-              !automatic ||
-              status !== "idle" ||
-              actions.isLoading ||
-              attempted.current === target
-            )
-              return;
-            attempted.current = target;
-            actions.onApprove();
-          }, [automatic, actions, target, status]);
-          return hidden ? null : card;
-        };
-      },
-      allows: (slug) => customModels.has(slug),
-      homeOrigin: () => homeOrigin,
-      refreshAccounts() {
-        return appScope?.queryClient.invalidateQueries(
-          {
-            predicate: ({ queryKey: [category, key] }) =>
-              (category === "accounts" && key === "check") ||
-              (category === "usage-settings" && key === "accounts-check"),
+          bindModuleRef("sidebarRoutes", imported(routes.source, table, "侧栏路由表导入"));
+        },
+        { use: usesLinks },
+      );
+
+      for (const [name, label, predicate, resolve] of [
+        [
+          "dotHref",
+          "Dot 导航地址",
+          (source) => source.includes('"/dots"') && source.includes("orbitId"),
+          (source) => source.includes("encodeURIComponent") && !source.includes("/thread/"),
+        ],
+        [
+          "projectHref",
+          "项目导航地址",
+          (source) => source.includes('"/g/:projectId/project"'),
+          (source) => source.includes("}/project`"),
+        ],
+      ]) {
+        bind(name, label, predicate, resolve, { use: usesLinks });
+      }
+
+      for (const [label, marker, destination] of [
+        ["侧栏导航入口模块", 'animatedIcon:"sidebar-new-chat"', /destinationId:([\w$]+)\.id\b/g],
+        [
+          "侧栏图标入口模块",
+          "data-slate-sidebar-peek-area",
+          /"data-sidebar-destination":([\w$]+)\.id\b/g,
+        ],
+      ]) {
+        patchSource(
+          label,
+          (source) => source.includes(marker) && source.search(destination) !== -1,
+          (navigation) => {
+            navigation.source = navigation.source.replaceAll(
+              destination,
+              '"data-checker-next-href":$1.browserHref??$1.href,$&',
+            );
           },
-          { throwOnError: true },
+          { use: usesLinks },
+        );
+      }
+
+      patchSource(
+        "新建聊天导航按钮模块",
+        (source) => /\{[^{}]*\bnewChatMessage:[^{}]*\}=[\w$]+/.test(source),
+        (button) => {
+          const [, start] = single(
+            [...button.source.matchAll(/onStartChat:([\w$]+)/g)],
+            "新建聊天操作",
+          );
+          replace(button, `onClick:${start}`, `"data-checker-next-href":"/",onClick:${start}`);
+        },
+        { use: usesLinks },
+      );
+
+      const projectRow = /projectId:([\w$]+),actions:[\w$]+/g;
+      patchSource(
+        "项目侧栏链接模块",
+        (source) =>
+          source.includes("onOpenProject:") &&
+          source.includes("excludePinnedConversations:") &&
+          /projectId:[\w$]+,actions:[\w$]+/.test(source),
+        (project) => {
+          const row = single([...project.source.matchAll(projectRow)], "项目侧栏行");
+          replace(
+            project,
+            row[0],
+            `"data-checker-next-href":${api}.projectHref(${row[1]}),${row[0]}`,
+          );
+        },
+        { use: usesLinks },
+      );
+
+      patchSource(
+        "侧栏功能入口模块",
+        sidebarFeatures,
+        (features) => {
+          features.source = features.source.replaceAll(
+            /onSelect:(?:\([\w$,]*\)|[\w$]+)=>\{(?:(?:[\w$]+|\(0,[\w$]+\.[\w$]+\))\([^()]*\),)?[\w$]+\(("\/[^"\\]*"|[\w$]+\.[\w$]+|`(?:[^`\\$]|\$\{[\w$]+\.[\w$]+\})+`)(?=[,)])/g,
+            "href:$1,$&",
+          );
+        },
+        { use: usesLinks },
+      );
+
+      patchSource(
+        "分支菜单模块",
+        (source) =>
+          source.includes('id:"chatgptConversations.messageActions.more"') &&
+          source.includes('id:"chatgptConversations.messageActions.branchInNewChat"'),
+        (messages) => {
+          const menu = declared(messages, "消息菜单", (source) =>
+            source.includes('id:"chatgptConversations.messageActions.more"'),
+          );
+          const branch = declared(messages, "分支菜单", (source) =>
+            source.includes('id:"chatgptConversations.messageActions.branchInNewChat"'),
+          );
+          append(messages, `${menu}=${api}.branchMenu(${menu},${branch});`);
+        },
+        { page: "chat", use: usesLinks, after: [subscriptionModule, pageModule] },
+      );
+    }
+
+    const copyModule = patchSource(
+      "消息复制模块",
+      (source) =>
+        source.includes('.getAttribute("data-chatgpt-copy-reference")') &&
+        source.includes("mdastExtensions:"),
+      (messages) => {
+        const walk = declared(
+          messages,
+          "原生消息引用遍历",
+          (source) => source.includes("mdastExtensions:") && source.includes(".contentReferences"),
+        );
+        const scanner = declarations(messages)[walk].toString();
+        const [, parse, options] = single(
+          [
+            ...scanner.matchAll(
+              /\(0,([\w$]+\.[\w$]+)\)\([\w$]+\.content,(\{[^;]*?\})\)\.children\b/g,
+            ),
+          ].filter(([, , parseOptions]) => parseOptions.includes("mdastExtensions:")),
+          "原生 Markdown 解析器",
+        );
+        const [, , resolve] = single(
+          [...scanner.matchAll(/([\w$]+)=\(0,([\w$]+\.[\w$]+)\)\(/g)].filter(([, result]) =>
+            ["index", "reference"].every((field) =>
+              new RegExp(`(?<![\\w$])${RegExp.escape(result)}\\.${field}\\b`).test(scanner),
+            ),
+          ),
+          "原生引用解析接口",
+        );
+        append(
+          messages,
+          `${api}.register({parseMarkdown:content=>(0,${parse})(content,${options}),resolveReference:${resolve}});`,
         );
       },
-      getTurns(conversationId, includeDetails = false) {
-        const conversation = conversations.get(conversationId);
-        const scope = appScope;
+      {
+        page: "chat",
+        use: (items, page) => items.early || usesFormattedCopy(items, page),
+        onExports(exportsObject) {
+          const [, copyText] = findExport(
+            exportsObject,
+            "原生消息复制接口",
+            matchFunction((source) =>
+              source.includes('.getAttribute("data-chatgpt-copy-reference")'),
+            ),
+          );
+          native.messageText = copyText;
+        },
+        provides: ["messageText", "parseMarkdown", "resolveReference"],
+      },
+    );
+
+    {
+      const usesCopy = (items) => items.copy;
+      const usesCopyOptions = (items) => items.raw || items.details;
+      const usesRawCopy = (items) => items.raw;
+      const dotControllers = new Map();
+      let dotMessageContext;
+      const subscribeCopy = (listener) => {
+        pageWindow.addEventListener(CHATGPT_COPY_EVENT, listener);
+        return () => pageWindow.removeEventListener(CHATGPT_COPY_EVENT, listener);
+      };
+      const getCopyEnabled = () => chatgptCopyButtonEnabled;
+      const useCopyEnabled = createStoreHook(CHATGPT_COPY_EVENT, getCopyEnabled);
+
+      const formatLink = (reference) => {
+        const url = native.referenceUrl(reference);
+        const title = native.referenceText(reference);
+        return url ? native.markdownLink(title ?? url, url) : (title ?? "");
+      };
+      const formatMessageMarkdown = (item, sources = []) => {
+        const references = item.contentReferences;
+        const parts = [];
+        const nodes = [{ node: native.parseMarkdown(item.content), prefix: "" }];
+        for (const { node, prefix, end: parentEnd } of nodes) {
+          const start = node.position?.start.offset;
+          const end = node.position?.end.offset;
+          if (start == null || end == null) continue;
+          if (
+            ["leafDirective", "textDirective"].includes(node.type) &&
+            node.name === "chatgpt-content-reference"
+          ) {
+            const match = native.resolveReference(node.attributes, references);
+            if (match) {
+              parts.push({
+                start,
+                end,
+                prefix,
+                reference: match.reference,
+              });
+            }
+          } else if (node.type === "text") {
+            // 引用标题可含行内格式，标记可能跨越相邻的 Markdown 节点。
+            for (const match of item.content
+              .slice(start, parentEnd)
+              .matchAll(/\uE200[^\uE200\uE201]*\uE201/g)) {
+              const offset = start + match.index;
+              if (offset >= end) break;
+              const marker = match[0];
+              const reference = native.resolveReference({ marker_text: marker }, references)
+                ?.reference ?? {
+                type: marker.slice(1, -1).split("\uE202")[0],
+                matched_text: marker,
+              };
+              parts.push({
+                start: offset,
+                end: offset + marker.length,
+                prefix,
+                reference,
+              });
+            }
+          } else if (node.children) {
+            let continuation = prefix;
+            if (node.type === "blockquote") continuation += "> ";
+            else if (node.type === "listItem") {
+              const first = node.children[0]?.position?.start.offset;
+              if (first != null) {
+                continuation = item.content
+                  .slice(item.content.lastIndexOf("\n", first - 1) + 1, first)
+                  .replace(/>(?![ \t])/g, "> ")
+                  .replace(/[^> \t]/g, " ");
+              }
+            }
+            nodes.push(
+              ...node.children.map((child) => ({
+                node: child,
+                prefix: continuation,
+                end,
+              })),
+            );
+          }
+        }
+        let content = "";
+        let offset = 0;
+        for (const part of parts.sort((a, b) => a.start - b.start)) {
+          const { reference } = part;
+          let text;
+          if (reference.model_dil_v2) {
+            const markdown = native.fallbackMarkdown(reference);
+            if (markdown == null) throw new Error("富文本消息的 Markdown 尚未载入");
+            text = formatMessageMarkdown(
+              {
+                content: markdown,
+                contentReferences: reference.source_content_references ?? [],
+              },
+              Object.values(
+                reference.model_dil_v2.appData?.opGenui?.componentResults ?? {},
+              ).flatMap((component) =>
+                component.componentName === "Cite" ? (component.state?.items ?? []) : [],
+              ),
+            );
+          } else if (reference.category === "code_block") {
+            text = native
+              .markdown({
+                type: "code",
+                lang: reference.data.language,
+                value: native.codeContent(reference.data),
+              })
+              .trimEnd();
+          } else if (reference.category !== "visualization") {
+            const links = native.referenceSources(reference);
+            const [type, ...values] = reference.matched_text?.startsWith("\uE200")
+              ? reference.matched_text.slice(1, -1).split("\uE202")
+              : [];
+            if (links.length) {
+              text = links.map(formatLink).filter(Boolean).join(" ");
+            } else if (type === "url" && values.length === 2) {
+              text = formatLink({ title: values[0], url: values[1] });
+            } else if (type === "cite") {
+              text = values
+                .map((id) => sources.find((source) => source.ref_id === id))
+                .filter(Boolean)
+                .map(formatLink)
+                .filter(Boolean)
+                .join(" ");
+            } else {
+              text =
+                reference.link_markdown ??
+                reference.data?.content ??
+                native.referenceText(reference) ??
+                native.markerText(reference);
+            }
+          }
+          content += item.content.slice(offset, part.start);
+          content +=
+            typeof text === "string"
+              ? text.replaceAll("\n", `\n${part.prefix}`)
+              : item.content.slice(part.start, part.end);
+          offset = part.end;
+        }
+        content += item.content.slice(offset);
+        return native.messageText({
+          ...item,
+          content,
+          contentReferences: references,
+        });
+      };
+
+      function CopyButton({ getText, message = false, disabled = false }) {
+        const [state, setState] = native.useState("idle");
+        const copying = native.useRef(false);
+        const timer = native.useRef();
+        native.useLayoutEffect(() => () => clearTimeout(timer.current), []);
+        const icon = state === "success" ? "copied" : state === "error" ? "copyError" : "copy";
+        const label =
+          state === "loading"
+            ? "正在复制"
+            : state === "success"
+              ? "已复制"
+              : state === "error"
+                ? "复制失败"
+                : message
+                  ? "复制消息"
+                  : "复制全文";
+        return native.createElement(
+          message ? "button" : native.button,
+          {
+            ...(message
+              ? {
+                  type: "button",
+                  className: "button ghost icon-button message-action-button",
+                }
+              : { color: "toolbar", size: "toolbar", uniform: true }),
+            disabled,
+            "aria-label": label,
+            title: label,
+            onClick: async (event) => {
+              event.stopPropagation();
+              if (copying.current) return;
+              copying.current = true;
+              clearTimeout(timer.current);
+              setState("loading");
+              try {
+                await pageWindow.navigator.clipboard.writeText(getText());
+                setState("success");
+              } catch (error) {
+                reportChatgptOperationFailure(message ? "复制消息" : "复制全文", error);
+                setState("error");
+              } finally {
+                copying.current = false;
+              }
+              timer.current = setTimeout(() => setState("idle"), 1000);
+            },
+          },
+          native.createElement(native.icon, {
+            icon: {
+              assets: {
+                16: native[`${icon}16`],
+                20: native[`${icon}20`],
+              },
+            },
+            size: message ? "secondary" : "leading",
+            "aria-hidden": true,
+          }),
+        );
+      }
+
+      function CopyHeader({ dot = false, allowsThreadContentOverlap, ...props }) {
+        const enabled = useCopyEnabled();
+        if (!enabled || !native.shell?.HeaderAction || !native.shell?.HeaderToolbar?.Actions) {
+          return null;
+        }
+        return native.createElement(
+          native.ErrorBoundary,
+          null,
+          native.createElement(
+            native.shell.HeaderAction,
+            {
+              actionId: "checker-next-copy-conversation",
+              align: "end",
+              order: 1,
+              unifiedSlotPosition: dot ? "thread" : undefined,
+              allowsThreadContentOverlap,
+            },
+            native.createElement(
+              native.shell.HeaderToolbar.Actions,
+              null,
+              native.createElement(CopyButton, props),
+            ),
+          ),
+        );
+      }
+
+      function DotCopy({ controller, header = false }) {
+        const timeline = native.useMemo(
+          () => controller.services.conversations.timeline(controller.roomId),
+          [controller],
+        );
+        const state = native.useSyncExternalStore(
+          timeline.subscribe,
+          timeline.getSnapshot,
+          timeline.getSnapshot,
+        );
+        const enabled = useCopyEnabled();
+        if (!enabled) return null;
+        return native.createElement(header ? CopyHeader : CopyButton, {
+          dot: header,
+          disabled: state.messages.length === 0,
+          getText: () => formatDotConversation(controller),
+        });
+      }
+
+      bridge.getTurns = (conversationId, includeDetails = false) => {
+        const conversation = shared.conversations.get(conversationId);
+        const scope = shared.appScope;
         if (!conversation) throw new Error("当前会话尚未载入");
-        if (!scope && (includeDetails || !conversation.turns))
+        if (!scope && (includeDetails || !conversation.turns)) {
           throw new Error("当前会话状态尚未载入");
+        }
         if (includeDetails) {
           const messages = native.messages({
             current_node: scope.get(native.currentNode, conversation.id),
@@ -1674,24 +2394,26 @@
           return turns;
         }
         return conversation.turns ?? native.turns(scope.get, conversation.id);
-      },
-      useMessageCopy(props) {
+      };
+      bridge.useMessageCopy = (props) => {
         const ref = native.useRef(null);
         ref.current = props.getMessageCopy;
         return ref;
-      },
-      copyMessage({ item, assistantItem, conversationId, favoriteSourceMessageIds }) {
+      };
+      bridge.copyMessage = ({ item, assistantItem, conversationId, favoriteSourceMessageIds }) => {
         if (
           (!item && !assistantItem) ||
           (!chatgptCopyRawEnabled && !(assistantItem && chatgptCopyDetailsEnabled))
-        )
+        ) {
           return;
+        }
         try {
-          if (!assistantItem || !chatgptCopyDetailsEnabled)
+          if (!assistantItem || !chatgptCopyDetailsEnabled) {
             return bridge.getMessageText(item ?? assistantItem, conversationId);
-          const mapping = appScope.get(native.mapping, conversationId);
+          }
+          const mapping = shared.appScope.get(native.mapping, conversationId);
           const id =
-            favoriteSourceMessageIds?.findLast((id) => mapping?.[id]) ??
+            favoriteSourceMessageIds?.findLast((itemId) => mapping?.[itemId]) ??
             assistantItem.latestMessageId ??
             assistantItem.messageId;
           if (!mapping?.[id]) throw new Error("本轮消息尚未载入");
@@ -1699,23 +2421,25 @@
           for (let node = mapping[id]; node; node = mapping[node.parent]) {
             const source = node.message;
             if (source?.author.role === "user") break;
-            if (["assistant", "tool"].includes(source?.author.role))
+            if (["assistant", "tool"].includes(source?.author.role)) {
               items.push(bridge.getMessageText({ source }, conversationId));
+            }
           }
           return items.reverse().filter(Boolean).join("\n\n") || undefined;
         } catch (error) {
           reportChatgptOperationFailure("复制消息", error);
         }
-      },
-      getMessageText(item, conversationId) {
+      };
+      bridge.getMessageText = (item, conversationId) => {
         if (item.source) {
           const message = item.source;
           const { content, metadata = {} } = message;
-          if (content.content_type === "thoughts")
+          if (content.content_type === "thoughts") {
             return content.thoughts
               .map((thought) => thought.content || thought.summary)
               .filter(Boolean)
               .join("\n\n");
+          }
           if (content.content_type === "reasoning_recap") return content.content;
           const tool =
             message.author.role === "tool"
@@ -1752,14 +2476,14 @@
           if (chatgptCopyRawEnabled) return native.messageContent(message);
           const rendered = native.renderMessage(message);
           return rendered
-            ? messageText({
+            ? formatMessageMarkdown({
                 content: rendered.markdown,
                 contentReferences: rendered.contentReferences,
               })
             : "";
         }
         if (chatgptCopyRawEnabled && ["user-message", "assistant-message"].includes(item.type)) {
-          const mapping = appScope?.get(native.mapping, conversationId);
+          const mapping = shared.appScope?.get(native.mapping, conversationId);
           return (item.sourceMessageIds ?? [item.messageId])
             .map((id) => {
               const message = mapping?.[id]?.message;
@@ -1772,1630 +2496,1242 @@
         if (item.type === "user-message") return item.message;
         if (item.type === "assistant-message") {
           if (!native.messageText) throw new Error("原生复制接口尚未载入");
-          return messageText(item);
+          return formatMessageMarkdown(item);
         }
         return "";
-      },
-    };
-    pageWindow.__checkerNextRuntimeModelBridge = bridge;
-    pageWindow.addEventListener("checker-next-runtime-model-request", () => {
-      lastState = undefined;
-      scheduleState();
-    });
-    pageWindow.addEventListener("checker-next-runtime-model-set", async (event) => {
-      const active = activeControl();
-      const conversationId = active?.conversationId;
-      try {
-        const detail = event.detail;
-        if (active) active.error = null;
-        scheduleState();
-        if (!active) throw new Error("当前页面的模型控件尚未载入");
-        if (active.kind === "dot") {
-          const settings = {};
-          if (typeof detail.model === "string" && detail.model) settings.model = detail.model;
-          if (Object.hasOwn(detail, "thinkingEffort")) settings.effort = detail.thinkingEffort;
-          if (Object.keys(settings).length === 0) return;
-          const applied = await native
-            .threadClient(active.scope, active.hostId)
-            .updateThreadSettingsForNextTurn(active.conversationId, settings);
-          if (!applied) throw new Error("线程模型设置未应用");
-          return;
-        }
-        if (detail.origin === "chat" || detail.origin === "work") {
-          const conversation = conversations.get(conversationId);
-          if (getChatgptPage() === "chat") {
-            if (!conversation || !appScope) throw new Error("当前会话状态尚未载入");
-            const origin = detail.origin === "work" ? "tpp" : null;
-            origins.set(conversation.id, origin);
-            const serverId = appScope.get(native.serverId, conversation.id);
-            if (serverId) origins.set(serverId, origin);
-            native.setOrigin(appScope, conversation.id, origin);
-            appScope.queryClient.setQueryData(
-              ["chatgpt-conversation", serverId ?? conversation.id],
-              applyOrigin,
-            );
-          } else {
-            if (homeScope?.pathname !== location.pathname) throw new Error("新会话状态尚未载入");
-            homeOrigin = detail.origin;
-            native.setHome(homeScope.scope, detail.origin);
-          }
-        }
-        let model;
-        if (typeof detail.model === "string" && detail.model) {
-          const option = native.resolveModel(active.catalog, {
-            slug: detail.model,
-            thinkingEffort: null,
+      };
+      bridge.dotHeader = (fn, Menu) =>
+        function (props) {
+          const getController = () => dotControllers.get(props.roomId);
+          const controller = native.useSyncExternalStore(
+            subscribeCopy,
+            getController,
+            getController,
+          );
+          const result = fn(props);
+          if (!controller) return result;
+          const copy = native.createElement(
+            native.ErrorBoundary,
+            { key: "checker-next-copy" },
+            native.createElement(DotCopy, { controller }),
+          );
+          let inserted = false;
+          const children = result.props.children.map((child) => {
+            if (child?.props?.actionId !== "orbit-messaging-actions") return child;
+            const group = child.props.children;
+            const actions = group.props.children.flatMap((action) => {
+              if (action?.type !== Menu) return [action];
+              inserted = true;
+              return [action, copy];
+            });
+            return native.cloneElement(child, {}, native.cloneElement(group, {}, ...actions));
           });
-          model = {
-            slug: detail.model,
-            thinkingEffort:
-              active.catalog?.defaultThinkingEffortByModelSlug?.[detail.model] ??
-              option?.thinkingEffort ??
-              null,
-            versionId: native.modelVersion(active.catalog, detail.model),
-          };
-        }
-        if (Object.hasOwn(detail, "thinkingEffort")) {
-          model = {
-            ...(model ?? active.selectedModel),
-            thinkingEffort: detail.thinkingEffort,
-          };
-        }
-        if (model) {
-          let efforts = customModels.get(model.slug);
-          if (!efforts) {
-            efforts = new Set();
-            customModels.set(model.slug, efforts);
-          }
-          const effort = model.thinkingEffort ?? null;
-          if (!efforts.has(effort)) {
-            efforts.add(effort);
-            active.scope.queryClient.setQueriesData(
-              {
-                predicate: ({ queryKey }) =>
-                  ["chatgpt-models", "chatgpt-tpp-models"].includes(queryKey[0]),
-              },
-              (data) => {
-                const extended = extendModels(data);
-                return extended === data ? undefined : extended;
-              },
-            );
-          }
-          if (
-            !detail.model &&
-            Object.hasOwn(detail, "thinkingEffort") &&
-            active.onThinkingEffortChange
-          )
-            await active.onThinkingEffortChange(detail.thinkingEffort);
-          else await active.onModelChange(model);
-        }
-        scheduleState();
-      } catch (error) {
-        if (active && activeControl() === active && active.conversationId === conversationId) {
-          active.error = String(error);
-          scheduleState();
-        } else reportChatgptOperationFailure("切换模型", error);
-      }
-    });
-    pageWindow.navigation.addEventListener("currententrychange", scheduleState);
-  }
-
-  function compileChatgptModule(source, strict = true) {
-    const script = document.createElement("script");
-    script.nonce = document.querySelector("script[nonce]")?.nonce ?? "";
-    script.textContent = `${strict ? '"use strict";' : ""}globalThis.__checkerNextModule=Object.values({${source}})[0];`;
-    try {
-      document.head.append(script);
-      const factory = pageWindow.__checkerNextModule;
-      if (typeof factory !== "function") throw new Error("页面未能执行模块补丁");
-      return factory;
-    } finally {
-      script.remove();
-      delete pageWindow.__checkerNextModule;
-    }
-  }
-
-  function getChatgptModuleExports(source, gettersOnly = false) {
-    const [, exports, require] = source.match(/^[^(]+\([^,]+,([^,]+),([^)]*)\)\{/);
-    const match = source.match(
-      new RegExp(`${RegExp.escape(require)}\\.d\\(${RegExp.escape(exports)},\\{([^{}]*)\\}`),
-    );
-    if (!match) return {};
-    const getters = Object.fromEntries(
-      [...match[1].matchAll(/(?:^|,)([\w$]+):\(\)=>([\w$.]+)/g)].map((entry) => [
-        entry[1],
-        entry[2],
-      ]),
-    );
-    const offset = match.index + match[0].length;
-    if (gettersOnly || source[offset] !== ",") return getters;
-
-    const references = new WeakMap();
-    const reference = (name) => {
-      const value = new Proxy({}, { get: (_, key) => reference(`${name}.${String(key)}`) });
-      references.set(value, name);
-      return value;
-    };
-    const scope = new Proxy(
-      {},
-      {
-        has: () => true,
-        get: (_, key) => (key === Symbol.unscopables ? undefined : reference(String(key))),
-      },
-    );
-    const values = source.slice(offset + 1, source.lastIndexOf("})") + 1);
-    const definitions = compileChatgptModule(
-      `read(scope){with(scope){return ${values}}}`,
-      false,
-    )(scope);
-    return {
-      ...getters,
-      ...Object.fromEntries(
-        Object.entries(definitions).map(([key, value]) => [
-          key,
-          references.get(value) ?? (typeof value === "string" ? JSON.stringify(value) : value),
-        ]),
-      ),
-    };
-  }
-
-  function createChatgptModulePatches() {
-    const patches = [];
-    const bindings = {};
-    const module = (label, predicate, transform, page, ...after) => {
-      const entry = {
-        label,
-        predicate,
-        page,
-        after,
-        apply(target) {
-          const next = {
-            id: target.id,
-            source: target.source,
-            bindings: {},
-          };
-          transform(next);
-          if (next.source !== target.source) target.factory = compileChatgptModule(next.source);
-          target.source = next.source;
-          Object.assign(bindings, next.bindings);
-        },
-      };
-      patches.push(entry);
-      return entry;
-    };
-    const usedBy =
-      (use) =>
-      (...args) =>
-        Object.assign(module(...args), { use });
-    const navigation = usedBy((items) => items.links);
-    const copyControls = usedBy((items) => items.copy);
-    const copyOptions = usedBy((items) => items.raw || items.details);
-    const formattedCopy = (items, page) =>
-      page === "chat" && !items.raw && (items.copy || items.details);
-    const markdownCopy = usedBy(formattedCopy);
-    const earlyActions = usedBy((items) => items.early);
-    const messageInfo = usedBy((items) => items.info);
-    const pasteModule = usedBy((items) => items.paste);
-    const planModule = usedBy((items) => items.plan);
-    const single = (items, label) => {
-      if (items.length !== 1) throw new Error(`${label}匹配到 ${items.length} 个结果`);
-      return items[0];
-    };
-    const imported = (target, reference, label) => {
-      const [namespace, key] = reference.split(".");
-      const [, id] = single(
-        [
-          ...target.source.matchAll(
-            new RegExp(`(?<![\\w$])${RegExp.escape(namespace)}=[\\w$]+\\("([^"]+)"\\)`, "g"),
-          ),
-        ],
-        label,
-      );
-      return [id, key];
-    };
-    const local = (target, [id, key], label) => {
-      const [, require] = target.source.match(/^[^(]+\([^,]+,[^,]+,([^)]*)\)\{/);
-      const [, namespace] = single(
-        [
-          ...target.source.matchAll(
-            new RegExp(`([\\w$]+)=${RegExp.escape(require)}\\("${RegExp.escape(id)}"\\)`, "g"),
-          ),
-        ],
-        label,
-      );
-      return `${namespace}.${key}`;
-    };
-    // 函数声明在入口前完成提升，词法绑定保留为状态引用。
-    const declarations = (target) => {
-      if (!target.declarations) {
-        const names = [
-          ...new Set(
-            [...target.source.matchAll(/\bfunction\s+([\w$]+)\(/g)].map((match) => match[1]),
-          ),
-        ];
-        const getters = names.length
-          ? compileChatgptModule(
-              target.source.replace(
-                "{",
-                `{return {${names.map((name) => `${JSON.stringify(name)}:()=>${name}`).join(",")}};`,
+          return native.createElement(
+            native.Fragment,
+            null,
+            native.cloneElement(result, {}, ...children),
+            !inserted &&
+              native.createElement(
+                native.ErrorBoundary,
+                null,
+                native.createElement(DotCopy, { controller, header: true }),
               ),
-            )()
-          : {};
-        target.declarations = {};
-        for (const [name, get] of Object.entries(getters)) {
-          try {
-            const value = get();
-            if (typeof value === "function") target.declarations[name] = value;
-          } catch (error) {
-            if (error.name !== "ReferenceError") throw error;
-          }
-        }
-      }
-      return target.declarations;
-    };
-    const declared = (target, label, predicate) =>
-      single(
-        Object.entries(declarations(target)).filter(([, fn]) => predicate(fn.toString())),
-        label,
-      )[0];
-    const exported = (target, label, predicate) => {
-      if (!target.functions) {
-        target.exports = getChatgptModuleExports(target.source);
-        target.getters = getChatgptModuleExports(target.source, true);
-        const functions = declarations(target);
-        target.functions = Object.fromEntries(
-          Object.entries(target.exports).flatMap(([key, value]) =>
-            typeof value === "function"
-              ? [[key, value]]
-              : value in functions
-                ? [[key, functions[value]]]
-                : [],
-          ),
-        );
-      }
-      const matches = Object.entries(target.functions).filter(([exportName, fn]) =>
-        typeof predicate === "string" ? exportName === predicate : predicate(fn.toString()),
-      );
-      const [exportName, fn] = single(
-        [...new Map(matches.map((item) => [item[1], item])).values()],
-        label,
-      );
-      return {
-        exportName,
-        name: fn.name,
-        inline: typeof target.exports[exportName] === "function",
-        getter: exportName in target.getters,
-        toString: () => fn.toString(),
-      };
-    };
-    const append = (target, addition) => {
-      target.source = `${target.source.slice(0, -1)};${addition}}`;
-    };
-    const replace = (target, from, to) => {
-      if (!target.source.includes(from)) throw new Error("原生函数定义未匹配");
-      target.source = target.source.replace(from, () => to);
-    };
-    const wrap = (target, fn, wrapper) => {
-      const value = fn.inline ? fn.toString() : fn.name;
-      const wrapped = `${wrapper}(${value})`;
-      if (fn.inline) {
-        replace(target, value, wrapped);
-      } else if (fn.getter) {
-        append(target, `${fn.name}=${wrapped};`);
-      } else {
-        const [, exports, require] = target.source.match(/^[^(]+\([^,]+,([^,]+),([^)]*)\)\{/);
-        const define = `${require}.d(${exports},`;
-        replace(target, define, `${fn.name}=${wrapped};${define}`);
-      }
-    };
-    const api = "globalThis.__checkerNextRuntimeModelBridge";
-    const fakePlan = `localStorage.getItem(${JSON.stringify(CHATGPT_FAKE_PLAN_ENABLED_KEY)})==="true"?localStorage.getItem(${JSON.stringify(CHATGPT_FAKE_PLAN_KEY)})||"pro":""`;
-
-    module(
-      "国际化状态模块",
-      (source) => source.includes('locale:"en",messages:{}') && !source.includes(".formatMessage"),
-      (intl) => {
-        const [, value] = single(
-          Object.entries(getChatgptModuleExports(intl.source)),
-          "国际化状态接口",
-        );
-        append(intl, `${api}.register({intl:${value}});`);
-      },
-    );
-
-    const reactModule = module(
-      "React 模块",
-      (source) => source.includes(".useSyncExternalStore=") && source.includes(".createElement="),
-      (react) => append(react, `${api}.register(arguments[1]);`),
-    );
-    const readsScope = (source) =>
-      source.includes(".useMemo)") && source.includes(".chain=") && source.includes(".value=");
-    const scopeModule = module("状态作用域模块", readsScope, (scopes) => {
-      const useScope = exported(scopes, "状态作用域接口", readsScope);
-      scopes.bindings.useScope = [scopes.id, useScope.exportName];
-      wrap(scopes, useScope, `${api}.scope`);
-    });
-    const subscriptionModule = usedBy((items, page) =>
-      page === "dot" ? items.model : page === "chat" && (items.approval || items.links),
-    )(
-      "状态订阅模块",
-      (source) =>
-        source.includes(".createSubscriberStore(") && source.includes(".useSyncExternalStore)"),
-      (state) => {
-        const selector = declared(
-          state,
-          "状态订阅选项",
-          (source) => source.includes(".cacheKey") && source.includes(".enabled"),
-        );
-        const options = new RegExp(
-          `(?<![\\w$.])${RegExp.escape(selector)}\\([\\w$]+,[\\w$]+,[\\w$]+\\)`,
-        );
-        const useValue = exported(state, "状态订阅接口", (source) => options.test(source));
-        state.bindings.useValue = [state.id, useValue.exportName];
-      },
-    );
-
-    copyControls(
-      "按钮组件模块",
-      (source) => source.includes("uniformAtMobile:") && source.includes("sizingLabels:"),
-      (button) => {
-        const render = exported(button, "按钮组件", (source) => !source.includes(".to"));
-        button.bindings.button = [button.id, render.exportName];
-      },
-    );
-
-    copyControls(
-      "图标组件模块",
-      (source) => source.includes("icon16:") && source.includes(".CompactSource"),
-      (icon) => {
-        const render = exported(icon, "图标组件", (source) => source.includes('"assets"in'));
-        icon.bindings.icon = [icon.id, render.exportName];
-      },
-    );
-
-    for (const [name, asset] of [
-      ["copy16", "square-on-square-light-16"],
-      ["copy20", "square-on-square-light-20"],
-      ["copied16", "checkmark-lg-light-16"],
-      ["copied20", "checkmark-lg-light-20"],
-      ["copyError16", "circle-exclamation-mark-light-16"],
-      ["copyError20", "circle-exclamationmark-light-20"],
-    ]) {
-      copyControls(
-        asset,
-        (source) => source.includes(`={kind:"sprite",name:"${asset}"`),
-        (icon) => {
-          const [, exportName] = single(
-            [...icon.source.matchAll(/[\w$]+\.([\w$]+)=\{kind:"sprite",name:/g)],
-            "图标资源",
           );
-          icon.bindings[name] = [icon.id, exportName];
-        },
-      );
-    }
-
-    const navItem = (source) =>
-      source.includes("excludeFromNavigation:") &&
-      source.includes('"data-sidebar-destination":') &&
-      source.includes("animatedIcon:");
-    navigation(
-      "侧栏导航组件模块",
-      navItem,
-      (navigation) => {
-        const item = exported(navigation, "侧栏导航项", navItem);
-        wrap(navigation, item, `${api}.sidebarNav`);
-      },
-      undefined,
-      reactModule,
-    );
-
-    navigation(
-      "侧栏行组件模块",
-      (source) =>
-        source.includes("hasNavigationLink:") && source.includes("data-sidebar-cycle-item"),
-      (row) => {
-        const render = exported(row, "侧栏行", (source) => source.includes("hasNavigationLink:"));
-        wrap(row, render, `${api}.sidebarRow`);
-      },
-      undefined,
-      reactModule,
-    );
-
-    const sidebarButton = /let ([\w$]+)=[\w$]+=>\{let\{type:/;
-    navigation(
-      "侧栏按钮链接模块",
-      (source) => sidebarButton.test(source) && source.includes('"data-uniform"'),
-      (button) => {
-        const name = button.source.match(sidebarButton)[1];
-        append(button, `${name}=${api}.sidebarButton(${name});`);
-      },
-      undefined,
-      reactModule,
-    );
-
-    const sidebarFeatures = (source) =>
-      source.includes("availableDestinations:") &&
-      /onRestore:(?:[\w$]+|\([\w$,]*\))=>/.test(source);
-    navigation("侧栏路由模块", sidebarFeatures, (routes) => {
-      const table = single(
-        [
-          ...new Set(
-            Array.from(
-              routes.source.matchAll(/([\w$]+\.[\w$]+)\.home\.destinationId\b/g),
-              (m) => m[1],
-            ),
-          ),
-        ],
-        "侧栏路由表",
-      );
-      routes.bindings.sidebarRoutes = imported(routes, table, "侧栏路由表导入");
-    });
-
-    for (const [name, label, predicate, resolve] of [
-      [
-        "dotHref",
-        "Dot 导航地址",
-        (source) => source.includes('"/dots"') && source.includes("orbitId"),
-        (source) => source.includes("encodeURIComponent") && !source.includes("/thread/"),
-      ],
-      [
-        "projectHref",
-        "项目导航地址",
-        (source) => source.includes('"/g/:projectId/project"'),
-        (source) => source.includes("}/project`"),
-      ],
-    ]) {
-      navigation(label, predicate, (routes) => {
-        const href = exported(routes, label, resolve);
-        routes.bindings[name] = [routes.id, href.exportName];
-      });
-    }
-
-    for (const [label, marker, destination] of [
-      ["侧栏导航入口模块", 'animatedIcon:"sidebar-new-chat"', /destinationId:([\w$]+)\.id\b/g],
-      [
-        "侧栏图标入口模块",
-        "data-slate-sidebar-peek-area",
-        /"data-sidebar-destination":([\w$]+)\.id\b/g,
-      ],
-    ]) {
-      navigation(
-        label,
-        (source) => source.includes(marker) && source.search(destination) !== -1,
-        (navigation) => {
-          navigation.source = navigation.source.replaceAll(
-            destination,
-            '"data-checker-next-href":$1.browserHref??$1.href,$&',
+        };
+      bridge.dotMessage = (fn) =>
+        function (props) {
+          dotMessageContext ??= native.createContext(null);
+          return native.createElement(
+            dotMessageContext.Provider,
+            { value: props.message },
+            native.createElement(fn, props),
           );
-        },
+        };
+      bridge.dotActions = (fn) =>
+        function (props) {
+          const message = native.useContext(dotMessageContext);
+          const enabled = useCopyEnabled();
+          const actions = fn(props);
+          if (!message || !enabled) return actions;
+          const copy = native.createElement(
+            native.ErrorBoundary,
+            { key: "checker-next-copy" },
+            native.createElement(CopyButton, {
+              message: true,
+              getText: () => {
+                if (!message.text) throw new Error("消息中没有可复制的正文");
+                return message.text;
+              },
+            }),
+          );
+          return native.cloneElement(
+            actions,
+            {},
+            ...(message.self
+              ? [copy, ...actions.props.children]
+              : [...actions.props.children, copy]),
+          );
+        };
+
+      shared.headerExtensions.push((id, conversation) =>
+        native.createElement(CopyHeader, {
+          key: "checker-next-copy-header",
+          allowsThreadContentOverlap: !conversation?.isWorkConversation,
+          disabled: !conversation?.copyReady,
+          getText: () =>
+            formatChatgptConversation(bridge.getTurns(id, chatgptCopyDetailsEnabled), id),
+        }),
       );
-    }
 
-    navigation(
-      "新建聊天导航按钮模块",
-      (source) => /\{[^{}]*\bnewChatMessage:[^{}]*\}=[\w$]+/.test(source),
-      (button) => {
-        const [, start] = single(
-          [...button.source.matchAll(/onStartChat:([\w$]+)/g)],
-          "新建聊天操作",
-        );
-        replace(button, `onClick:${start}`, `"data-checker-next-href":"/",onClick:${start}`);
-      },
-    );
-
-    const projectRow = /projectId:([\w$]+),actions:[\w$]+/g;
-    navigation(
-      "项目侧栏链接模块",
-      (source) =>
-        source.includes("onOpenProject:") &&
-        source.includes("excludePinnedConversations:") &&
-        /projectId:[\w$]+,actions:[\w$]+/.test(source),
-      (project) => {
-        const row = single([...project.source.matchAll(projectRow)], "项目侧栏行");
-        replace(
-          project,
-          row[0],
-          `"data-checker-next-href":${api}.projectHref(${row[1]}),${row[0]}`,
-        );
-      },
-    );
-
-    navigation("侧栏功能入口模块", sidebarFeatures, (features) => {
-      features.source = features.source.replaceAll(
-        /onSelect:(?:\([\w$,]*\)|[\w$]+)=>\{(?:(?:[\w$]+|\(0,[\w$]+\.[\w$]+\))\([^()]*\),)?[\w$]+\(("\/[^"\\]*"|[\w$]+\.[\w$]+|`(?:[^`\\$]|\$\{[\w$]+\.[\w$]+\})+`)(?=[,)])/g,
-        "href:$1,$&",
+      bind(
+        "button",
+        "按钮组件模块",
+        (source) => source.includes("uniformAtMobile:") && source.includes("sizingLabels:"),
+        (source) => !source.includes(".to"),
+        { use: usesCopy },
       );
-    });
-
-    const modelPicker = (source) =>
-      [...source.matchAll(/\{([^{}]*\bonThinkingEffortChange:[^{}]*)\}=[\w$]+/g)].some(
-        ([, props]) =>
-          ["models:", "selectedModel:", "onModelChange:", "isTppConversation:"].every((property) =>
-            props.includes(property),
-          ),
+      bind(
+        "icon",
+        "图标组件模块",
+        (source) => source.includes("icon16:") && source.includes(".CompactSource"),
+        (source) => source.includes('"assets"in'),
+        { use: usesCopy },
       );
-    module(
-      "模型控件模块",
-      modelPicker,
-      (picker) => {
-        const renderPicker = exported(picker, "模型控件", modelPicker);
-        wrap(picker, renderPicker, `${api}.picker`);
-      },
-      undefined,
-      scopeModule,
-    );
-
-    const mapsTurns = (source) =>
-      source.includes("renderedTurns:") && source.includes("isMostRecentTurn:");
-    module(
-      "会话轮次模块",
-      mapsTurns,
-      (turns) => {
-        const render = exported(turns, "会话轮次映射", mapsTurns);
-        wrap(turns, render, `${api}.turns`);
-      },
-      "chat",
-    );
-
-    const pageModule = module(
-      "会话页面模块",
-      (source) => source.includes("ChatGptConversationPage:"),
-      (page) => {
-        const view = exported(page, "会话页面", (source) =>
-          /\{[^{}]*\bisInlinePreview:[^{}]*\}=[\w$]+/.test(source),
+      for (const [name, asset] of [
+        ["copy16", "square-on-square-light-16"],
+        ["copy20", "square-on-square-light-20"],
+        ["copied16", "checkmark-lg-light-16"],
+        ["copied20", "checkmark-lg-light-20"],
+        ["copyError16", "circle-exclamation-mark-light-16"],
+        ["copyError20", "circle-exclamationmark-light-20"],
+      ]) {
+        bind(
+          name,
+          asset,
+          (source) => source.includes(`={kind:"sprite",name:"${asset}"`),
+          (value) => value?.kind === "sprite" && value.name === asset,
+          { raw: true, use: usesCopy },
         );
-        const source = view.toString();
-        const serverIds = new Set(
-          [...source.matchAll(/serverConversationId:([\w$]+)/g)].map((match) => match[1]),
-        );
-        const selector = single(
-          [
-            ...new Set(
-              [...serverIds].flatMap((serverId) =>
-                [
-                  ...source.matchAll(
-                    new RegExp(
-                      `(?<![\\w$.])${RegExp.escape(serverId)}=\\(0,[\\w$]+\\.[\\w$]+\\)\\(([\\w$]+\\.[\\w$]+),[\\w$]+\\)`,
-                      "g",
-                    ),
-                  ),
-                ].map((match) => match[1]),
-              ),
-            ),
-          ],
-          "会话 ID 状态",
-        );
-        page.bindings.serverId = imported(page, selector, "会话 ID 状态导入");
-        wrap(page, view, `${api}.chatView`);
-      },
-      "chat",
-    );
+      }
+      bind(
+        "shell",
+        "页面布局模块",
+        (source) => source.includes("HeaderAction:") && source.includes("HeaderToolbar:"),
+        (value) => Boolean(value?.HeaderAction && value?.HeaderToolbar),
+        { raw: true, use: usesCopy },
+      );
 
-    const dotController = /\{[^{}]*\bsubscribeToUpdates:[^{}]*\}=[\w$]+/;
-    copyControls(
-      "Dots 消息状态模块",
-      (source) => dotController.test(source),
-      (messages) => {
-        const create = exported(messages, "Dots 消息控制器", (source) =>
-          dotController.test(source),
-        );
-        wrap(messages, create, `${api}.dotController`);
-      },
-      "dot",
-    );
+      const dotControllerPattern = /\{[^{}]*\bsubscribeToUpdates:[^{}]*\}=[\w$]+/;
+      wrap(
+        "Dots 消息状态模块",
+        (source) => dotControllerPattern.test(source),
+        (source) => dotControllerPattern.test(source),
+        (fn) =>
+          afterCall(fn, (_, controller) => {
+            dotControllers.set(controller.roomId, controller);
+            controller.dispose = afterCall(controller.dispose, () => {
+              if (dotControllers.get(controller.roomId) === controller) {
+                dotControllers.delete(controller.roomId);
+              }
+            });
+            queueMicrotask(() => pageWindow.dispatchEvent(new pageWindow.Event(CHATGPT_COPY_EVENT)));
+          }),
+        { page: "dot", use: usesCopy },
+      );
 
-    copyControls(
-      "Dots 消息组件模块",
-      (source) =>
-        source.includes("message-inline-actions--orbit") &&
-        source.includes("className:`message-row ${"),
-      (messages) => {
-        const renderMessage = declared(messages, "Dots 消息行", (source) =>
+      patchSource(
+        "Dots 消息组件模块",
+        (source) =>
+          source.includes("message-inline-actions--orbit") &&
           source.includes("className:`message-row ${"),
-        );
-        const actions = declared(messages, "Dots 消息操作栏", (source) =>
-          source.includes("`message-inline-actions${"),
-        );
-        append(
-          messages,
-          `${renderMessage}=${api}.dotMessage(${renderMessage});${actions}=${api}.dotActions(${actions});`,
-        );
-      },
-      "dot",
-    );
+        (messages) => {
+          const renderMessage = declared(messages, "Dots 消息行", (source) =>
+            source.includes("className:`message-row ${"),
+          );
+          const actions = declared(messages, "Dots 消息操作栏", (source) =>
+            source.includes("`message-inline-actions${"),
+          );
+          append(
+            messages,
+            `${renderMessage}=${api}.dotMessage(${renderMessage});${actions}=${api}.dotActions(${actions});`,
+          );
+        },
+        { page: "dot", use: usesCopy },
+      );
 
-    copyControls(
-      "Dot 顶栏模块",
-      (source) => source.includes('actionId:"orbit-messaging-actions"'),
-      (header) => {
-        const render = declared(header, "Dot 顶栏", (source) =>
-          source.includes('actionId:"orbit-messaging-actions"'),
-        );
-        const menu = single(
-          [
-            ...new Set(
-              [...header.source.matchAll(/\(0,[\w$]+\.(?:jsx|jsxs)\)\(([\w$]+),\{([^{}]*)/g)]
-                .filter((match) =>
-                  ["conversationId:", "roomId:", "shareableDot:"].every((property) =>
-                    match[2].includes(property),
-                  ),
-                )
-                .map((match) => match[1]),
-            ),
-          ],
-          "Dot 更多操作",
-        );
-        append(header, `${render}=${api}.dotHeader(${render},${menu});`);
-      },
-      "dot",
-    );
+      patchSource(
+        "Dot 顶栏模块",
+        (source) => source.includes('actionId:"orbit-messaging-actions"'),
+        (header) => {
+          const render = declared(header, "Dot 顶栏", (source) =>
+            source.includes('actionId:"orbit-messaging-actions"'),
+          );
+          const menu = single(
+            [
+              ...new Set(
+                [...header.source.matchAll(/\(0,[\w$]+\.(?:jsx|jsxs)\)\(([\w$]+),\{([^{}]*)/g)]
+                  .filter((match) =>
+                    ["conversationId:", "roomId:", "shareableDot:"].every((property) =>
+                      match[2].includes(property),
+                    ),
+                  )
+                  .map((match) => match[1]),
+              ),
+            ],
+            "Dot 更多操作",
+          );
+          append(header, `${render}=${api}.dotHeader(${render},${menu});`);
+        },
+        { page: "dot", use: usesCopy },
+      );
 
-    usedBy((items) => items.collapse)(
-      "分析内容模块",
-      (source) => source.includes('"chatgpt.pythonExecution.status"'),
-      (analysis) => {
-        const activity = declared(
-          analysis,
-          "分析内容组件",
-          (source) =>
-            source.includes("defaultExpanded:") &&
-            source.includes(".code.length") &&
-            source.includes(".output.length"),
-        );
-        append(analysis, `${activity}=${api}.analysis(${activity});`);
-      },
-      "chat",
-    );
-
-    copyControls(
-      "页面布局模块",
-      (source) => source.includes("HeaderAction:") && source.includes("HeaderToolbar:"),
-      (shell) => {
-        const [exportName] = single(
-          Object.entries(getChatgptModuleExports(shell.source)),
-          "页面布局接口",
-        );
-        shell.bindings.shell = [shell.id, exportName];
-      },
-    );
-
-    const contentModule = usedBy(
-      (items) => items.copy || items.raw || items.details || items.info || items.approval,
-    )(
-      "会话内容模块",
-      (source) =>
-        source.includes("context_truncation_continuation:") &&
-        source.includes("getRenderTelemetry:") &&
-        source.includes("isStreaming:(0,"),
-      (content) => {
-        const render = exported(
-          content,
-          "会话内容接口",
-          (source) =>
-            source.includes("context_truncation_continuation:") &&
-            source.includes("getRenderTelemetry:"),
-        );
-        content.bindings.turns = [content.id, render.exportName];
-        const source = render.toString();
-        const imports = Object.fromEntries(
-          [...content.source.matchAll(/([\w$]+)=[\w$]+\("([^"]+)"\)/g)].map((match) => [
-            match[1],
-            match[2],
-          ]),
-        );
-        for (const [name, field] of [
-          ["currentNode", "current_node"],
-          ["mapping", "mapping"],
-        ]) {
-          const value = single(
-            [...source.matchAll(new RegExp(`${field}:([\\w$]+)`, "g"))],
-            field,
+      let msgDataSource;
+      hook(
+        "消息数据模块",
+        (source) => {
+          const matched =
+            source.includes("is_visually_hidden_from_conversation") &&
+            source.includes(".search_model_queries");
+          if (matched) msgDataSource = source;
+          return matched;
+        },
+        (exportsObject) => {
+          const walk = single(
+            [
+              ...msgDataSource.matchAll(
+                /function ([\w$]+)\([^)]*\)\{[^{}]*\.current_node[^{}]*\.mapping\[/g,
+              ),
+            ],
+            "会话消息遍历",
           )[1];
-          const reference = single(
+          const fullBranch = new RegExp(`return ${RegExp.escape(walk)}\\([\\w$]+\\)`);
+          for (const [name, predicate] of [
+            ["messages", (source) => fullBranch.test(source)],
+            [
+              "messageContent",
+              (source) => source.includes(".parts.map(") && source.includes(".text"),
+            ],
+            ["searchQueries", (source) => source.includes(".search_model_queries")],
+          ]) {
+            const [, fn] = findExport(exportsObject, name, matchFunction(predicate));
+            native[name] = fn;
+          }
+        },
+        { use: usesCopyOptions, provides: ["messages", "messageContent", "searchQueries"] },
+      );
+
+      bind(
+        "renderMessage",
+        "消息文本模块",
+        (source) =>
+          source.includes("hasUserAttachmentPreview:") &&
+          source.includes("sourceMarkdown:") &&
+          source.includes("codex_file_citation_authoritative"),
+        (source) =>
+          source.includes("hasUserAttachmentPreview:") && source.includes("sourceMarkdown:"),
+        { use: (items) => !items.raw && items.details },
+      );
+
+      bind(
+        "fallbackMarkdown",
+        "富文本正文模块",
+        (source) => source.includes("fallbackMarkdownVersion:"),
+        (source) => source.includes(".fallbackMarkdown"),
+        { use: usesFormattedCopy },
+      );
+
+      hook(
+        "内容引用模块",
+        (source) =>
+          source.includes('"chatgpt-content-reference"') &&
+          source.includes("content_references_by_file:"),
+        (exportsObject) => {
+          for (const [name, predicate] of [
+            [
+              "referenceSources",
+              (source) => source.includes(".fallback_items") && source.includes(".sources"),
+            ],
+            [
+              "referenceText",
+              (source) =>
+                source.includes(".alt") &&
+                source.includes(".prompt_text") &&
+                source.indexOf(".alt") < source.indexOf(".title"),
+            ],
+            [
+              "referenceUrl",
+              (source) => source.includes(".cloud_doc_url") && source.includes(".source_url"),
+            ],
+            ["markerText", (source) => source.includes(".payload.length")],
+          ]) {
+            const [, fn] = findExport(exportsObject, name, matchFunction(predicate));
+            native[name] = fn;
+          }
+        },
+        {
+          use: usesFormattedCopy,
+          provides: ["referenceSources", "referenceText", "referenceUrl", "markerText"],
+        },
+      );
+
+      bind(
+        "codeContent",
+        "代码块正文模块",
+        (source) => source.includes("has_redundant_fences:") && source.includes(".children"),
+        (source) => source.includes("has_redundant_fences:"),
+        { page: "chat", use: usesFormattedCopy },
+      );
+
+      const serializeLink = /\(0,([\w$]+\.[\w$]+)\)\(\{type:"link"/;
+      const isMarkdownLink = (source) =>
+        source.includes("resourceLink:!0") && serializeLink.test(source);
+      let markdownLinkSource;
+      hook(
+        "Markdown 序列化模块",
+        (source) => {
+          const matched = isMarkdownLink(source);
+          if (matched) markdownLinkSource = source;
+          return matched;
+        },
+        (exportsObject) => {
+          const [, link] = findExport(
+            exportsObject,
+            "Markdown 链接",
+            matchFunction(isMarkdownLink),
+          );
+          native.markdownLink = link;
+          const [, serialize] = single(
+            [...link.toString().matchAll(new RegExp(serializeLink, "g"))],
+            "Markdown 序列化接口",
+          );
+          bindModuleRef("markdown", imported(markdownLinkSource, serialize, "Markdown 序列化模块"));
+        },
+        { use: usesFormattedCopy, provides: ["markdownLink", "markdown"] },
+      );
+
+      for (const [use, label, find, field] of [
+        [usesRawCopy, "用户消息复制入口", findUserMessage, "copyContentRef:"],
+        [usesCopyOptions, "助手消息复制入口", findMessageActions, "copyText:"],
+      ]) {
+        patchSource(
+          label,
+          messageModule,
+          (messages) => {
+            const name = find(messages);
+            const source = declarations(messages)[name].toString();
+            const [, props] = source.match(/^function [\w$]+\(([\w$]+)\)/);
+            const component = { source };
+            replace(component, "{", `{const checkerCopy=()=>${api}.copyMessage(${props});`);
+            replace(component, field, `getMessageCopy:checkerCopy,${field}`);
+            replace(messages, source, component.source);
+          },
+          { page: "chat", use },
+        );
+      }
+
+      const patchCopyButton = (label, role, writeCall, getFields) => {
+        const surface = `surface:"${role}_message"`;
+        const matches = (source) => source.includes(surface) && writeCall.test(source);
+        patchSource(
+          label,
+          matches,
+          (button) => {
+            const fn = declared(button, label, matches);
+            const source = declarations(button)[fn].toString();
+            const write = single([...source.matchAll(new RegExp(writeCall, "g"))], "写入消息内容");
+            const start = source.lastIndexOf(surface, write.index);
+            if (start < 0) throw new Error("复制操作未匹配");
+            const body = source.indexOf(";", start) + 1;
+            if (!body || body > write.index) throw new Error("复制操作未匹配");
+            let click = source.slice(body, write.index);
+            if (role === "user") {
+              const [, payload] = write;
+              click = `const ${payload}=checkerCopy.current?.()??(()=>{${click};return ${payload}})()`;
+            } else {
+              for (const [name, value] of getFields(write)) {
+                const [assignment] = single(
+                  [
+                    ...click.matchAll(
+                      new RegExp(
+                        `(?:(?:^|;)(?:let|const|var) |,)${RegExp.escape(name)}=(?!=)`,
+                        "g",
+                      ),
+                    ),
+                  ],
+                  label,
+                );
+                click = click.replace(assignment, () => `${assignment}checkerText!=null?${value}:`);
+              }
+              click = `const checkerText=checkerCopy.current?.();${click}`;
+            }
+            const [, props] = source.match(/^function [\w$]+\(([\w$]+)\)/);
+            replace(
+              button,
+              source,
+              source
+                .slice(0, body)
+                .replace("{", () => `{const checkerCopy=${api}.useMessageCopy(${props});`) +
+                click +
+                source.slice(write.index),
+            );
+          },
+          { page: "chat", use: role === "user" ? usesRawCopy : usesCopyOptions },
+        );
+      };
+      patchCopyButton(
+        "用户消息复制按钮",
+        "user",
+        /;\(0,[\w$]+\.[\w$]+\)\(([\w$]+),[\w$]+\)\.then\(/,
+      );
+      patchCopyButton(
+        "助手消息复制按钮",
+        "assistant",
+        /\(0,[\w$]+\.[\w$]+\)\([^,;{}]*\{((?:"text\/(?:plain|html)":[\w$]+,?){2})\},[\w$]+\)\.then\(/,
+        ([, formats]) =>
+          [...formats.matchAll(/"text\/(plain|html)":([\w$]+)/g)].map(([, format, name]) => [
+            name,
+            format === "plain" ? "checkerText" : "null",
+          ]),
+      );
+    }
+
+    {
+      const usesPaste = (items) => items.paste;
+      const composers = new WeakMap();
+      const pasteModes = new WeakMap();
+      const composerState = (target) => {
+        let state = composers.get(target);
+        if (!state) {
+          state = {};
+          composers.set(target, state);
+        }
+        return state;
+      };
+      const bindControllerState = (controller) => {
+        const state = composerState(controller.view ?? controller);
+        composers.set(controller, state);
+        if (controller.view) composers.set(controller.view, state);
+        return state;
+      };
+      const effectiveThreshold = (mode, threshold) => {
+        if (mode === "text") return Infinity;
+        if (mode === "auto" || mode === "file") return 1;
+        return threshold;
+      };
+
+      bridge.promptLimit = (controller, limit) => {
+        bindControllerState(controller).limit = limit;
+        return limit;
+      };
+      bridge.pasteMode = (event) => pasteModes.get(event) ?? "native";
+      bridge.pasteThreshold = (event, threshold) =>
+        effectiveThreshold(bridge.pasteMode(event), threshold);
+      bridge.clipboardThreshold = (target, threshold) =>
+        effectiveThreshold(composers.get(target)?.paste?.mode, threshold);
+      bridge.paste = (props) => {
+        const fn = props.handlePaste;
+        props.handlePaste = function (view, ...args) {
+          const state = composers.get(view);
+          if (
+            !state?.handler ||
+            chatgptPasteMode === "native" ||
+            (chatgptPasteMode === "auto" && !native.isPromptTooLong)
+          ) {
+            return fn.call(this, view, ...args);
+          }
+          const paste = { mode: chatgptPasteMode, upload: null };
+          const dispatch = view.dispatch;
+          state.paste = paste;
+          view.dispatch = (transaction) => {
+            if (paste.upload && transaction.docChanged) {
+              const upload = paste.upload;
+              paste.upload = null;
+              if (native.isPromptTooLong(state.limit, transaction.doc.content.size) && upload()) {
+                return;
+              }
+            }
+            dispatch(transaction);
+          };
+          try {
+            return fn.call(this, view, ...args);
+          } finally {
+            delete state.paste;
+            view.dispatch = dispatch;
+          }
+        };
+        return props;
+      };
+      bridge.pasteHandler = (controller, fn) => {
+        const state = bindControllerState(controller);
+        const handler = (event) => {
+          const paste = state.paste;
+          if (!paste) return fn(event);
+          pasteModes.set(event, paste.mode);
+          if (paste.mode === "auto") {
+            paste.upload = () => fn(event);
+            return false;
+          }
+          return fn(event);
+        };
+        state.handler = handler;
+        return handler;
+      };
+      bridge.removePasteHandler = (controller, handler) => {
+        controller.removePastedTextHandler(handler);
+        const state = composers.get(controller.view ?? controller);
+        if (state?.handler === handler) delete state.handler;
+      };
+
+      patchSource(
+        "输入长度模块",
+        (source) =>
+          source.includes("isPromptTooLong:") && source.includes(".view.state.doc.content.size"),
+        (composer) => {
+          const [call, check, limit, controller] = single(
+            [
+              ...composer.source.matchAll(
+                /(\(0,[\w$]+\.[\w$]+\)|[\w$]+)\(([\w$]+),([\w$]+)\.view\.state\.doc\.content\.size\)/g,
+              ),
+            ],
+            "输入长度判断",
+          );
+          replace(
+            composer,
+            call,
+            `${check}(${api}.promptLimit(${controller},${limit}),${controller}.view.state.doc.content.size)`,
+          );
+          append(composer, `${api}.register({isPromptTooLong:${check}});`);
+        },
+        {
+          use: (items) => chatgptPasteMode === "auto" && items.paste,
+          provides: ["isPromptTooLong"],
+        },
+      );
+
+      patchSource(
+        "文本粘贴模块",
+        (source) => source.includes("handlePaste(") && source.includes('emit("pasted-text",'),
+        (editor) => {
+          const [, view] = single(
+            [...editor.source.matchAll(/handlePaste\(([\w$]+),/g)],
+            "粘贴处理入口",
+          );
+          const [create, start, props] = single(
+            [...editor.source.matchAll(/\b(new [\w$.]+\([^,()]*,)([\w$]+)\)/g)].filter(
+              ([, , candidate]) =>
+                new RegExp(`(?<![\\w$.])${RegExp.escape(candidate)}\\.handlePaste\\b`).test(
+                  editor.source,
+                ),
+            ),
+            "编辑器粘贴配置",
+          );
+          replace(editor, create, `${start}${api}.paste(${props}))`);
+          const [condition, size, threshold] = single(
+            [
+              ...editor.source.matchAll(
+                /(Math\.max\([\w$]+\.length,[\w$]+\?\.length\?\?0\))>=([\w$]+\.[\w$]+)(?=&&[\w$]+\.emit\("pasted-text",)/g,
+              ),
+            ],
+            "粘贴文本长度",
+          );
+          replace(editor, condition, `${size}>=${api}.clipboardThreshold(${view},${threshold})`);
+        },
+        { use: usesPaste },
+      );
+
+      patchSource(
+        "粘贴附件模块",
+        (source) =>
+          source.includes("chatgptConversations.bigPaste.fileName") &&
+          source.includes("addPastedTextHandler"),
+        (composer) => {
+          const name = declared(composer, "粘贴附件处理", (source) =>
+            source.includes("chatgptConversations.bigPaste.fileName"),
+          );
+          const source = declarations(composer)[name].toString();
+          const paste = { source };
+          const [, event] = single(
             [
               ...source.matchAll(
+                /\{text:[\w$]+,markdown:[\w$]+,codeBlockLanguage:[\w$]+\}=([\w$]+)/g,
+              ),
+            ],
+            "粘贴文本参数",
+          );
+          const [condition, threshold, size] = single(
+            [...source.matchAll(/null!=([\w$]+)&&\(\1<=0\|\|([\w$]+)<\1\)/g)],
+            "粘贴附件长度",
+          );
+          const effective = `${api}.pasteThreshold(${event},${threshold})`;
+          replace(paste, condition, `null!=${effective}&&(${effective}<=0||${size}<${effective})`);
+          const [minimumCondition, minimum] = single(
+            [...source.matchAll(new RegExp(`${RegExp.escape(size)}<([\\w$]+\\.[\\w$]+)`, "g"))],
+            "粘贴附件起始长度",
+          );
+          replace(paste, minimumCondition, `${size}<${api}.pasteThreshold(${event},${minimum})`);
+          replace(paste, `null==${threshold}`, `null==${effective}`);
+          const [, controller, listener] = single(
+            [...source.matchAll(/([\w$]+)\.addPastedTextHandler\(([\w$]+)\)/g)],
+            "粘贴附件监听",
+          );
+          const [callback, argument] = single(
+            [
+              ...source.matchAll(
+                new RegExp(`(?<![\\w$])${RegExp.escape(listener)}=([\\w$]+)=>`, "g"),
+              ),
+            ],
+            "粘贴附件回调",
+          );
+          replace(paste, callback, `${listener}=${api}.pasteHandler(${controller},${argument}=>`);
+          replace(
+            paste,
+            `;return ${controller}.addPastedTextHandler(${listener})`,
+            `);return ${controller}.addPastedTextHandler(${listener})`,
+          );
+          replace(
+            paste,
+            `${controller}.removePastedTextHandler(${listener})`,
+            `${api}.removePasteHandler(${controller},${listener})`,
+          );
+          const [restore, available, text] = single(
+            [...source.matchAll(/text:(\(0,[\w$]+\.[\w$]+\)\(([\w$]+)\.length\))\?\2:void 0/g)],
+            "粘贴文本回填",
+          );
+          replace(
+            paste,
+            restore,
+            `text:(${available}||${api}.pasteMode(${event})!=="native"&&${text}.length<${minimum})?${text}:void 0`,
+          );
+          replace(composer, source, paste.source);
+        },
+        { use: usesPaste },
+      );
+    }
+
+    {
+      const usesInfo = (items) => items.info;
+      let AssistantInfoComponent;
+      let MessageIdContext;
+
+      const useMessageMetadata = (conversationId, targetId, messageIds, assistant) => {
+        const scope = shared.appScope;
+        const subscribe = native.useCallback(
+          (listener) => {
+            const stop = scope.watch((current) => {
+              current.get(native.mapping, conversationId);
+              listener();
+            });
+            pageWindow.addEventListener(CHATGPT_MESSAGE_INFO_EVENT, listener);
+            return () => {
+              stop();
+              pageWindow.removeEventListener(CHATGPT_MESSAGE_INFO_EVENT, listener);
+            };
+          },
+          [scope, conversationId],
+        );
+        const snapshot = () => {
+          if (!chatgptMessageInfoEnabled || !scope) return null;
+          const mapping = scope.get(native.mapping, conversationId);
+          const resolvedId =
+            targetId ??
+            messageIds?.findLast((id) => {
+              const message = mapping?.[id]?.message;
+              return (
+                message?.author.role === "assistant" &&
+                message.metadata?.is_visually_hidden_from_conversation !== true
+              );
+            });
+          const message = mapping?.[resolvedId]?.message;
+          const metadata = message?.metadata ?? {};
+          return JSON.stringify([
+            message?.create_time ?? null,
+            assistant ? (metadata.resolved_model_slug ?? metadata.model_slug ?? null) : null,
+            assistant ? (metadata.thinking_effort ?? null) : null,
+            assistant ? (metadata.default_model_slug ?? metadata.model_slug ?? null) : null,
+          ]);
+        };
+        const serialized = native.useSyncExternalStore(subscribe, snapshot, snapshot);
+        return serialized === null ? [] : JSON.parse(serialized);
+      };
+
+      shared.renderAssistantInfo = (conversationId, messageIds) => {
+        if (!chatgptMessageInfoEnabled || !AssistantInfoComponent) return null;
+        return native.createElement(
+          native.ErrorBoundary,
+          { key: "message-info" },
+          native.createElement(AssistantInfoComponent, { conversationId, messageIds }),
+        );
+      };
+
+      bridge.message = (fn, assistant = false) => {
+        if (assistant) {
+          function AssistantMessageInfo(props) {
+            MessageIdContext ??= native.createContext(null);
+            const contextId = native.useContext(MessageIdContext);
+            const [created, model, effort, requested] = useMessageMetadata(
+              props.conversationId,
+              contextId,
+              props.messageIds,
+              true,
+            );
+            const time = created == null ? null : created * 1000;
+            if (time === null && !model && !effort) return null;
+            const title = [
+              time === null ? null : formatAbsoluteTime(time),
+              model ? `响应模型：${model}` : null,
+              requested && requested !== model ? `请求模型：${requested}` : null,
+              effort ? `思考强度：${effort}` : null,
+            ]
+              .filter(Boolean)
+              .join("\n");
+            return native.createElement(
+              "span",
+              {
+                className: "ms-2 flex min-w-0 max-w-full items-center gap-2 text-xs text-tertiary",
+                "data-checker-message-info": "",
+                title,
+              },
+              model ? native.createElement("span", { className: "truncate" }, model) : null,
+              effort ? native.createElement("span", { className: "shrink-0" }, effort) : null,
+              time === null
+                ? null
+                : native.createElement(native.messageTime, {
+                    className: "shrink-0",
+                    sentAtMs: time,
+                    title,
+                  }),
+            );
+          }
+          AssistantInfoComponent = AssistantMessageInfo;
+          return function (props) {
+            MessageIdContext ??= native.createContext(null);
+            const result = fn({
+              ...props,
+              sourcesAction: native.createElement(
+                native.Fragment,
+                null,
+                props.sourcesAction,
+                native.createElement(
+                  native.ErrorBoundary,
+                  null,
+                  native.createElement(AssistantMessageInfo, {
+                    conversationId: props.conversationId,
+                    messageIds: props.favoriteSourceMessageIds,
+                  }),
+                ),
+              ),
+            });
+            return native.createElement(
+              MessageIdContext.Provider,
+              {
+                value:
+                  result?.props?.messageId ??
+                  props.assistantItem?.latestMessageId ??
+                  props.assistantItem?.messageId,
+              },
+              result,
+            );
+          };
+        }
+        function UserMessageInfo(props) {
+          const item = props.item;
+          const [created] = useMessageMetadata(
+            props.conversationId,
+            item.latestMessageId ?? item.serverMessageId ?? item.messageId,
+            undefined,
+            false,
+          );
+          const time = created == null ? null : created * 1000;
+          return native.createElement(
+            fn,
+            time === null ? props : { ...props, item: { ...item, sentAtMs: time } },
+          );
+        }
+        return function (props) {
+          const message = native.createElement(fn, props);
+          return props.item?.type === "user-message"
+            ? native.createElement(
+                native.ErrorBoundary,
+                { fallback: message },
+                native.createElement(UserMessageInfo, props),
+              )
+            : message;
+        };
+      };
+
+      patchSource(
+        "消息信息模块",
+        messageModule,
+        (messages) => {
+          const user = findUserMessage(messages);
+          const actions = findMessageActions(messages);
+          append(
+            messages,
+            `${user}=${api}.message(${user});${actions}=${api}.message(${actions},true);`,
+          );
+        },
+        { page: "chat", use: usesInfo, after: [reactModule, contentModule] },
+      );
+
+      wrap(
+        "消息时间格式模块",
+        (source) =>
+          source.includes("weekdayFormat:") &&
+          source.includes("weekday:") &&
+          source.includes(".formatDate("),
+        (source) =>
+          source.includes("weekdayFormat:") &&
+          source.includes("weekday:") &&
+          source.includes(".formatDate("),
+        (fn) =>
+          function (props) {
+            const { intl } = props;
+            return fn({
+              ...props,
+              intl: {
+                ...intl,
+                formatDate: (value, options) =>
+                  intl.formatDate(value, { ...options, timeZone: intl.timeZone }),
+              },
+            });
+          },
+        { page: "chat", use: usesInfo },
+      );
+
+      hook(
+        "消息时间模块",
+        (source) => source.includes("nowMs:") && source.includes("weekdayFormat:"),
+        (exportsObject) => {
+          wrapExport(
+            exportsObject,
+            "消息时间组件",
+            (source) => source.includes("sentAtMs:") && source.includes("weekdayFormat:"),
+            (fn) => {
+              const wrapped = function (props) {
+                const result = fn(props);
+                return result
+                  ? native.cloneElement(result, {
+                      title: props.title ?? formatAbsoluteTime(props.sentAtMs),
+                    })
+                  : result;
+              };
+              native.messageTime = wrapped;
+              return wrapped;
+            },
+          );
+        },
+        { page: "chat", use: usesInfo, provides: ["messageTime"] },
+      );
+    }
+
+    {
+      const usesEarly = (items) => items.early;
+      const useEarlyActions = createStoreHook(
+        CHATGPT_EARLY_ACTIONS_EVENT,
+        () => chatgptEarlyActionsEnabled,
+      );
+      const renderStandaloneEarlyRow = (conversationId, messageIds, actionRowRef) => {
+        if (!chatgptEarlyActionsEnabled || !native.actionRow) return null;
+        const info = shared.renderAssistantInfo?.(conversationId, messageIds);
+        if (!info) return null;
+        return native.createElement(native.actionRow, {
+          key: "checker-next-early-info",
+          actionRowRef,
+          tooltipSide: "bottom",
+          alwaysShowActions: true,
+          beforeOverflowActions: info,
+        });
+      };
+
+      bridge.earlyCopyText = (item, isImage) => {
+        if (!chatgptEarlyActionsEnabled || !item || item.completed || isImage) return "";
+        const text = native.messageText(item);
+        return text.trim() ? text : "";
+      };
+      bridge.hasMessageActions = (item, images) =>
+        Boolean(
+          chatgptEarlyActionsEnabled &&
+            (item?.completed === true ||
+              images.some((image) => image.src != null) ||
+              (item && native.messageText(item).trim().length > 0)),
+        );
+      bridge.messageActions = (fn) =>
+        function (props) {
+          useEarlyActions();
+          const result = fn(props);
+          if (result != null) return result;
+          return renderStandaloneEarlyRow(
+            props.conversationId,
+            props.favoriteSourceMessageIds,
+            props.actionRowRef,
+          );
+        };
+      bridge.turnActions = (fn, getActions) => {
+        const containsActions = (node) =>
+          node?.type === getActions() ||
+          (node?.type === native.Fragment && [node.props.children].flat().some(containsActions));
+        return function (props) {
+          useEarlyActions();
+          const result = fn(props);
+          if (
+            !chatgptEarlyActionsEnabled ||
+            !result ||
+            props.turnActions !== undefined ||
+            result.props.children.some(containsActions)
+          ) {
+            return result;
+          }
+          const extra = renderStandaloneEarlyRow(props.conversationId, props.turn.messageIds);
+          return extra
+            ? native.cloneElement(result, { children: [...result.props.children, extra] })
+            : result;
+        };
+      };
+
+      const checksTurn = (source) =>
+        source.includes(".suppressTurnActions") && /"in_progress"!==[\w$]+\.status/.test(source);
+      const turnCondition = wrap(
+        "轮次操作栏条件模块",
+        checksTurn,
+        (source) => source.includes(".suppressTurnActions"),
+        (fn) =>
+          function (turn, allowEarly = false) {
+            return allowEarly ? turn?.suppressTurnActions !== true : fn.call(this, turn);
+          },
+        { page: "chat", use: usesEarly },
+      );
+
+      const actionRowProps = (source) =>
+        source.includes("getCopyText:") &&
+        source.includes("beforeOverflowActions:") &&
+        source.includes("trailingActions:");
+      const actionRowModule = wrap(
+        "原生操作栏组件模块",
+        actionRowProps,
+        actionRowProps,
+        (fn) => {
+          const wrapped = function (props) {
+            const enabled = useEarlyActions();
+            return native.createElement(fn, {
+              ...props,
+              alwaysShowActions: props.alwaysShowActions || enabled,
+            });
+          };
+          native.actionRow = wrapped;
+          return wrapped;
+        },
+        { page: "chat", use: usesEarly, provides: ["actionRow"] },
+      );
+
+      patchSource(
+        "消息操作模块",
+        messageModule,
+        (messages) => {
+          const renderActions = findMessageActions(messages);
+          const actionsSource = declarations(messages)[renderActions].toString();
+          const actions = { source: actionsSource };
+          const [, item] = single(
+            [...actions.source.matchAll(/assistantItem:([\w$]+)/g)],
+            "助手消息参数",
+          );
+          const [, canCopy] = single(
+            [...actions.source.matchAll(/\bcanCopy:([\w$]+)(?=[,}])/g)],
+            "消息复制状态",
+          );
+          const [, isImage] = single(
+            [...actions.source.matchAll(/\bisImage:([^,}]+)/g)],
+            "图片操作状态",
+          );
+          const [assignment] = single(
+            [
+              ...actions.source.matchAll(
+                new RegExp(`[^\\w$.]${RegExp.escape(canCopy)}=(?!=)`, "g"),
+              ),
+            ],
+            "复制按钮可用状态",
+          );
+          replace(actions, "{", "{let checkerCopyText;");
+          replace(
+            actions,
+            assignment,
+            `${assignment}(checkerCopyText=${api}.earlyCopyText(${item},${isImage}))?true:`,
+          );
+          replace(actions, "copyText:", "copyText:checkerCopyText?checkerCopyText:");
+          replace(messages, actionsSource, actions.source);
+
+          const renderTurn = declared(messages, "会话轮次", (source) =>
+            source.includes(`(${renderActions},{`),
+          );
+          const turn = declarations(messages)[renderTurn].toString();
+          const [, turnValue] = single(
+            [...turn.matchAll(/favoriteSourceMessageIds:([\w$]+)\.messageIds/g)],
+            "轮次消息来源",
+          );
+          const namespace = localNamespace(
+            messages.source,
+            turnCondition.id,
+            "操作栏条件模块导入",
+          );
+          const [condition, check] = single(
+            [
+              ...turn.matchAll(
                 new RegExp(
-                  `(?:[,;])${RegExp.escape(value)}=[\\w$]+\\(([\\w$]+)\\.([\\w$]+),[\\w$]+\\)`,
+                  `(\\(0,${RegExp.escape(namespace)}\\.[\\w$]+\\))\\(${RegExp.escape(turnValue)}\\)`,
                   "g",
                 ),
               ),
             ],
-            name,
+            "轮次操作栏条件",
           );
-          content.bindings[name] = [imports[reference[1]], reference[2]];
-        }
-        const status = single(
-          [
-            ...source.matchAll(
-              /isStreaming:\(0,[\w$]+\.[\w$]+\)\([\w$]+\(([\w$]+)\.([\w$]+),[\w$]+\)\)/g,
-            ),
-          ],
-          "响应状态接口",
-        );
-        content.bindings.status = [imports[status[1]], status[2]];
-      },
-      "chat",
-    );
-    const checksTurn = (source) =>
-      source.includes(".suppressTurnActions") && /"in_progress"!==[\w$]+\.status/.test(source);
-    const turnCondition = earlyActions(
-      "轮次操作栏条件模块",
-      checksTurn,
-      (content) => {
-        const actions = exported(content, "轮次操作栏条件", (source) =>
-          source.includes(".suppressTurnActions"),
-        );
-        content.bindings.turnActions = [content.id, actions.exportName];
-        const [state] = single(
-          [...actions.toString().matchAll(/"in_progress"!==[\w$]+\.status/g)],
-          "轮次生成状态",
-        );
-        replace(
-          content,
-          actions.toString(),
-          actions.toString().replace(state, () => `(${state}||arguments[1]===true)`),
-        );
-      },
-      "chat",
-    );
-
-    copyOptions(
-      "消息数据模块",
-      (source) =>
-        source.includes("is_visually_hidden_from_conversation") &&
-        source.includes(".search_model_queries"),
-      (messages) => {
-        const walk = declared(
-          messages,
-          "会话消息遍历",
-          (source) => source.includes(".current_node") && source.includes(".mapping"),
-        );
-        const fullBranch = new RegExp(`return ${RegExp.escape(walk)}\\([\\w$]+\\)`);
-        for (const [name, predicate] of [
-          ["messages", (source) => fullBranch.test(source)],
-          [
-            "messageContent",
-            (source) => source.includes(".parts.map(") && source.includes(".text"),
-          ],
-          ["searchQueries", (source) => source.includes(".search_model_queries")],
-        ]) {
-          const fn = exported(messages, name, predicate);
-          messages.bindings[name] = [messages.id, fn.exportName];
-        }
-      },
-    );
-
-    usedBy((items) => !items.raw && items.details)(
-      "消息文本模块",
-      (source) =>
-        source.includes("hasUserAttachmentPreview:") &&
-        source.includes("sourceMarkdown:") &&
-        source.includes("codex_file_citation_authoritative"),
-      (messages) => {
-        const renderMessage = exported(
-          messages,
-          "消息文本接口",
-          (source) =>
-            source.includes("hasUserAttachmentPreview:") && source.includes("sourceMarkdown:"),
-        );
-        messages.bindings.renderMessage = [messages.id, renderMessage.exportName];
-      },
-    );
-
-    markdownCopy(
-      "富文本正文模块",
-      (source) => source.includes("fallbackMarkdownVersion:"),
-      (markdown) => {
-        const fallback = exported(markdown, "富文本 Markdown", (source) =>
-          source.includes(".fallbackMarkdown"),
-        );
-        markdown.bindings.fallbackMarkdown = [markdown.id, fallback.exportName];
-      },
-    );
-
-    markdownCopy(
-      "内容引用模块",
-      (source) =>
-        source.includes('"chatgpt-content-reference"') &&
-        source.includes("content_references_by_file:"),
-      (references) => {
-        for (const [name, predicate] of [
-          [
-            "referenceSources",
-            (source) => source.includes(".fallback_items") && source.includes(".sources"),
-          ],
-          [
-            "referenceText",
-            (source) =>
-              source.includes(".alt") &&
-              source.includes(".prompt_text") &&
-              source.indexOf(".alt") < source.indexOf(".title"),
-          ],
-          [
-            "referenceUrl",
-            (source) => source.includes(".cloud_doc_url") && source.includes(".source_url"),
-          ],
-          ["markerText", (source) => source.includes(".payload.length")],
-        ]) {
-          const fn = exported(references, name, predicate);
-          references.bindings[name] = [references.id, fn.exportName];
-        }
-      },
-    );
-
-    markdownCopy(
-      "代码块正文模块",
-      (source) => source.includes("has_redundant_fences:") && source.includes(".children"),
-      (code) => {
-        const content = exported(code, "代码块复制正文", (source) =>
-          source.includes("has_redundant_fences:"),
-        );
-        code.bindings.codeContent = [code.id, content.exportName];
-      },
-      "chat",
-    );
-
-    const serializeLink = /\(0,([\w$]+\.[\w$]+)\)\(\{type:"link"/;
-    const markdownLink = (source) =>
-      source.includes("resourceLink:!0") && serializeLink.test(source);
-    markdownCopy("Markdown 序列化模块", markdownLink, (markdown) => {
-      const link = exported(markdown, "Markdown 链接", markdownLink);
-      markdown.bindings.markdownLink = [markdown.id, link.exportName];
-      const [, serialize] = single(
-        [...link.toString().matchAll(new RegExp(serializeLink, "g"))],
-        "Markdown 序列化接口",
-      );
-      const [name, exportName] = serialize.split(".");
-      const [, id] = single(
-        [
-          ...markdown.source.matchAll(
-            new RegExp(`${RegExp.escape(name)}=[\\w$]+\\("([^"]+)"\\)`, "g"),
-          ),
-        ],
-        "Markdown 序列化模块",
-      );
-      markdown.bindings.markdown = [id, exportName];
-    });
-
-    for (const [name, brand] of [
-      ["routeScope", "RouteScope"],
-      ["composerScope", "ComposerScope"],
-    ]) {
-      module(
-        brand,
-        (source) => source.includes(`)("${brand}",`),
-        (scope) => {
-          const symbol = single(
-            [
-              ...scope.source.matchAll(
-                new RegExp(`([\\w$]+)=\\(0,[\\w$]+\\.[\\w$]+\\)\\("${brand}",`, "g"),
-              ),
-            ],
-            brand,
-          )[1];
-          const [exportName] = single(
-            Object.entries(getChatgptModuleExports(scope.source)).filter(
-              ([, value]) => value === symbol,
-            ),
-            brand,
+          const [, assistant] = single(
+            [...turn.matchAll(/assistantItem:([^,}]+)/g)],
+            "轮次助手消息",
           );
-          scope.bindings[name] = [scope.id, exportName];
-        },
-      );
-    }
-
-    const threadSettings = /([\w$]+)=\(0,[\w$]+\.[\w$]+\)\("modelSettings"\)/;
-    module(
-      "任务模型状态模块",
-      (source) => threadSettings.test(source),
-      (state) => {
-        const settings = state.source.match(threadSettings)[1];
-        const host = single(
-          [
-            ...state.source.matchAll(
-              new RegExp(
-                `${RegExp.escape(settings)},\\{hostId:[^{}]*?\\(([\\w$.]+),[\\w$]+\\),threadId:`,
-                "g",
-              ),
-            ),
-          ],
-          "任务宿主状态",
-        )[1];
-        const exports = Object.entries(getChatgptModuleExports(state.source));
-        for (const [name, symbol] of [
-          ["threadHost", host],
-          ["threadSettings", settings],
-        ]) {
-          const [exportName] = single(
-            exports.filter(([, value]) => value === symbol),
-            `${name} 原生导出`,
-          );
-          state.bindings[name] = [state.id, exportName];
-        }
-      },
-      "dot",
-    );
-
-    module(
-      "任务客户端模块",
-      (source) =>
-        source.includes(".forHost(") &&
-        source.includes(".rpc.dup()") &&
-        source.includes(".onRpcBroken("),
-      (client) => {
-        const access = exported(
-          client,
-          "任务客户端接口",
-          (source) => source.includes(".forHost(") && source.includes(".rpc.dup()"),
-        );
-        client.bindings.threadClient = [client.id, access.exportName];
-      },
-      "dot",
-    );
-
-    module(
-      "任务模型目录模块",
-      (source) => source.includes('"model/list"') && source.includes("additionalAvailableModels"),
-      (models) => {
-        const useModels = exported(
-          models,
-          "任务模型目录接口",
-          (source) =>
-            source.includes("additionalAvailableModels") &&
-            source.includes(".hostId") &&
-            source.includes(".enabled"),
-        );
-        models.bindings.useThreadModels = [models.id, useModels.exportName];
-      },
-      "dot",
-    );
-
-    module(
-      "Dot 会话模块",
-      (source) => source.includes("AeonMessagingRoomView:"),
-      (dot) => {
-        const renderDot = exported(dot, "Dot 会话接口", "AeonMessagingRoomView");
-        wrap(dot, renderDot, `${api}.dotPicker`);
-      },
-      "dot",
-      scopeModule,
-      subscriptionModule,
-    );
-
-    const conversationOrigin =
-      /function(?: [\w$]+)?\([\w$]+,[\w$]+,([\w$]+)\)\{[^{}]*\{[^{}]*conversationOrigin:\1\?\?null\}/;
-    module(
-      "会话状态模块",
-      (source) => conversationOrigin.test(source),
-      (conversation) => {
-        const setOrigin = exported(conversation, "会话模式接口", (source) =>
-          conversationOrigin.test(source),
-        );
-        conversation.bindings.setOrigin = [conversation.id, setOrigin.exportName];
-      },
-    );
-
-    const conversationStore = /\.set\([\w$.]+,[\w$.]+,[\w$]+\.conversationOrigin\)/;
-    module(
-      "会话存储模块",
-      (source) => conversationStore.test(source),
-      (conversation) => {
-        const store = exported(conversation, "会话存储接口", (source) =>
-          conversationStore.test(source),
-        );
-        wrap(conversation, store, `${api}.conversation`);
-      },
-    );
-
-    module(
-      "会话查询模块",
-      (source) =>
-        source.includes('queryKey:["chatgpt-conversation",') &&
-        source.includes('queryKey:["chatgpt-shared-conversation",'),
-      (queries) => {
-        const query = exported(queries, "会话查询接口", (source) =>
-          source.includes('queryKey:["chatgpt-conversation",'),
-        );
-        wrap(queries, query, `${api}.query`);
-      },
-    );
-
-    module(
-      "首页模式模块",
-      (source) =>
-        source.includes('"codex_composer_mode"') &&
-        source.includes('"oai-chat-surface-mode"') &&
-        source.includes("persistedMode:"),
-      (home) => {
-        const setHome = exported(
-          home,
-          "首页模式接口",
-          (source) => source.includes('"chat"===') && source.includes(".set("),
-        );
-        const homeSource = setHome.toString();
-        const homeGuard = single(
-          [...homeSource.matchAll(/"chat"===([\w$]+)&&([\w$]+)\.get\(([\w$.]+)\)\|\|/g)],
-          "首页模式选择条件",
-        );
-        replace(
-          home,
-          homeSource,
-          homeSource.replace(
-            homeGuard[0],
-            `${api}.homeOrigin()!=="chat"&&"chat"===${homeGuard[1]}&&${homeGuard[2]}.get(${homeGuard[3]})||`,
-          ),
-        );
-        const resolveHome = exported(
-          home,
-          "首页模式解析接口",
-          (source) => source.includes("persistedMode:") && source.includes("workOnlyModeEnabled:"),
-        );
-        const parameter = single(
-          [...resolveHome.toString().matchAll(/^function(?: [\w$]+)?\(([\w$]+)\)\{/g)],
-          "首页模式参数",
-        )[1];
-        replace(
-          home,
-          resolveHome.toString(),
-          resolveHome
-            .toString()
-            .replace(
-              "{",
-              `{if(${api}.homeOrigin()==="chat")${parameter}={...${parameter},workOnlyModeEnabled:false};`,
-            ),
-        );
-        home.bindings.setHome = [home.id, setHome.exportName];
-      },
-    );
-
-    module(
-      "模型解析模块",
-      (source) => source.includes("workspace_model_policy") && source.includes("modelConfigBySlug"),
-      (models) => {
-        const parseModels = exported(
-          models,
-          "模型目录解析接口",
-          (source) =>
-            source.includes("modelConfigBySlug:") &&
-            source.includes("internalOptions:") &&
-            source.includes("workspaceModelPolicy:"),
-        );
-        wrap(models, parseModels, `${api}.models`);
-        const resolveModel = exported(models, "模型选项解析接口", (source) =>
-          /defaultThinkingEffortByModelSlug\?\.\[[\w$]+\.slug\]/.test(source),
-        );
-        const modelVersion = exported(
-          models,
-          "模型版本解析接口",
-          (source) =>
-            source.includes("versionOptions?.find") && source.includes(".slugs.includes("),
-        );
-        models.bindings.resolveModel = [models.id, resolveModel.exportName];
-        models.bindings.modelVersion = [models.id, modelVersion.exportName];
-      },
-    );
-
-    module(
-      "模型额度模块",
-      (source) => source.includes("using_default_model_slug") && source.includes("model_slug==="),
-      (limits) => {
-        const resolveLimit = exported(
-          limits,
-          "模型额度解析接口",
-          (source) => source.includes("using_default_model_slug") && source.includes("versionId:"),
-        );
-        const limitModel = resolveLimit
-          .toString()
-          .match(/^function(?: [\w$]+)?\([^,]+,([^,]+),/)?.[1];
-        if (!limitModel) throw new Error("模型额度参数未匹配");
-        replace(
-          limits,
-          resolveLimit.toString(),
-          resolveLimit
-            .toString()
-            .replace("{", `{if(${api}.allows(${limitModel}.slug))return ${limitModel};`),
-        );
-      },
-    );
-
-    usedBy((items) => items.approval)(
-      "授权组件模块",
-      (source) =>
-        source.includes(".codex_mcp_elicitation?.kind") &&
-        source.includes("approveDisabled:") &&
-        source.includes("connectionRequired"),
-      (approval) => {
-        const render = declared(
-          approval,
-          "授权组件",
-          (source) =>
-            source.includes("scopedApproveAction:") && source.includes("approveDisabled:"),
-        );
-        append(approval, `${render}=${api}.approval(${render});`);
-      },
-      "chat",
-      subscriptionModule,
-      contentModule,
-    );
-
-    const copyModule = usedBy((items, page) => items.early || formattedCopy(items, page))(
-      "消息复制模块",
-      (source) =>
-        source.includes('.getAttribute("data-chatgpt-copy-reference")') &&
-        source.includes("mdastExtensions:"),
-      (messages) => {
-        const copyText = exported(messages, "原生消息复制接口", (source) =>
-          source.includes('.getAttribute("data-chatgpt-copy-reference")'),
-        );
-        const walk = declared(
-          messages,
-          "原生消息引用遍历",
-          (source) => source.includes("mdastExtensions:") && source.includes(".contentReferences"),
-        );
-        const scanner = declarations(messages)[walk].toString();
-        const [, parse, options] = single(
-          [
-            ...scanner.matchAll(
-              /\(0,([\w$]+\.[\w$]+)\)\([\w$]+\.content,(\{[^;]*?\})\)\.children\b/g,
-            ),
-          ].filter(([, , options]) => options.includes("mdastExtensions:")),
-          "原生 Markdown 解析器",
-        );
-        const [, , resolve] = single(
-          [...scanner.matchAll(/([\w$]+)=\(0,([\w$]+\.[\w$]+)\)\(/g)].filter(([, result]) =>
-            ["index", "reference"].every((field) =>
-              new RegExp(`(?<![\\w$])${RegExp.escape(result)}\\.${field}\\b`).test(scanner),
-            ),
-          ),
-          "原生引用解析接口",
-        );
-        messages.bindings.messageText = [messages.id, copyText.exportName];
-        append(
-          messages,
-          `${api}.register({parseMarkdown:content=>(0,${parse})(content,${options}),resolveReference:${resolve}});`,
-        );
-      },
-      "chat",
-    );
-
-    const actionRowProps = (source) =>
-      source.includes("getCopyText:") &&
-      source.includes("beforeOverflowActions:") &&
-      source.includes("trailingActions:");
-    const actionRowModule = earlyActions(
-      "原生操作栏组件模块",
-      actionRowProps,
-      (row) => {
-        const render = exported(row, "原生操作栏组件", actionRowProps);
-        row.bindings.actionRow = [row.id, render.exportName];
-      },
-      "chat",
-    );
-    const messageModule = (source) =>
-      source.includes("getCopyHtml") && source.includes("sourcesAction:");
-    const userMessage = (messages) =>
-      declared(
-        messages,
-        "消息组件",
-        (source) => source.includes('"user-message"') && /sentAtMs:[\w$]+\.sentAtMs\b/.test(source),
-      );
-    const messageActions = (messages) =>
-      declared(
-        messages,
-        "消息操作栏",
-        (source) => source.includes("assistantItem:") && source.includes("copyText:"),
-      );
-    const rawCopy = usedBy((items) => items.raw);
-    for (const [register, label, find, field] of [
-      [rawCopy, "用户消息复制入口", userMessage, "copyContentRef:"],
-      [copyOptions, "助手消息复制入口", messageActions, "copyText:"],
-    ]) {
-      register(
-        label,
-        messageModule,
-        (messages) => {
-          const name = find(messages);
-          const source = declarations(messages)[name].toString();
-          const [, props] = source.match(/^function [\w$]+\(([\w$]+)\)/);
-          const component = { source };
-          replace(component, "{", `{const checkerCopy=()=>${api}.copyMessage(${props});`);
-          replace(component, field, `getMessageCopy:checkerCopy,${field}`);
-          replace(messages, source, component.source);
-        },
-        "chat",
-      );
-    }
-    messageInfo(
-      "消息信息模块",
-      messageModule,
-      (messages) => {
-        const user = userMessage(messages),
-          actions = messageActions(messages);
-        append(
-          messages,
-          `${user}=${api}.message(${user});${actions}=${api}.message(${actions},true);`,
-        );
-      },
-      "chat",
-      reactModule,
-      contentModule,
-    );
-    earlyActions(
-      "消息操作模块",
-      messageModule,
-      (messages) => {
-        const renderActions = messageActions(messages);
-        const actionsSource = declarations(messages)[renderActions].toString();
-        const actions = { source: actionsSource };
-        const [, item] = single(
-          [...actions.source.matchAll(/assistantItem:([\w$]+)/g)],
-          "助手消息参数",
-        );
-        const [, canCopy] = single(
-          [...actions.source.matchAll(/\bcanCopy:([\w$]+)(?=[,}])/g)],
-          "消息复制状态",
-        );
-        const [, isImage] = single(
-          [...actions.source.matchAll(/\bisImage:([^,}]+)/g)],
-          "图片操作状态",
-        );
-        const [assignment] = single(
-          [...actions.source.matchAll(new RegExp(`[^\\w$.]${RegExp.escape(canCopy)}=(?!=)`, "g"))],
-          "复制按钮可用状态",
-        );
-        replace(actions, "{", "{let checkerCopyText;");
-        replace(
-          actions,
-          assignment,
-          `${assignment}(checkerCopyText=${api}.earlyCopyText(${item},${isImage}))?true:`,
-        );
-        replace(actions, "copyText:", "copyText:checkerCopyText?checkerCopyText:");
-        const row = local(messages, bindings.actionRow, "原生操作栏导入");
-        replace(actions, `(${row},{`, `(${api}.actionRow,{`);
-        replace(messages, actionsSource, actions.source);
-        const renderTurn = declared(messages, "会话轮次", (source) =>
-          source.includes(`(${renderActions},{`),
-        );
-        const turn = declarations(messages)[renderTurn].toString();
-        const [, turnValue] = single(
-          [...turn.matchAll(/favoriteSourceMessageIds:([\w$]+)\.messageIds/g)],
-          "轮次消息来源",
-        );
-        const check = `(0,${local(messages, bindings.turnActions, "操作栏条件模块导入")})`;
-        const [condition] = single(
-          [
-            ...turn.matchAll(
-              new RegExp(`${RegExp.escape(check)}\\(${RegExp.escape(turnValue)}\\)`, "g"),
-            ),
-          ],
-          "轮次操作栏条件",
-        );
-        const [, assistant] = single([...turn.matchAll(/assistantItem:([^,}]+)/g)], "轮次助手消息");
-        const [, images] = single([...turn.matchAll(/imageItems:([\w$]+)/g)], "轮次图片");
-        replace(
-          messages,
-          condition,
-          `${check}(${turnValue},${api}.hasMessageActions(${assistant},${images}))`,
-        );
-        append(
-          messages,
-          `${renderActions}=${api}.messageActions(${renderActions});${renderTurn}=${api}.turnActions(${renderTurn},()=>${renderActions});`,
-        );
-      },
-      "chat",
-      reactModule,
-      turnCondition,
-      copyModule,
-      actionRowModule,
-    );
-    navigation(
-      "分支菜单模块",
-      (source) =>
-        source.includes('id:"chatgptConversations.messageActions.more"') &&
-        source.includes('id:"chatgptConversations.messageActions.branchInNewChat"'),
-      (messages) => {
-        const menu = declared(messages, "消息菜单", (source) =>
-          source.includes('id:"chatgptConversations.messageActions.more"'),
-        );
-        const branch = declared(messages, "分支菜单", (source) =>
-          source.includes('id:"chatgptConversations.messageActions.branchInNewChat"'),
-        );
-        append(messages, `${menu}=${api}.branchMenu(${menu},${branch});`);
-      },
-      "chat",
-      subscriptionModule,
-      pageModule,
-    );
-
-    const copyButton = (label, role, writeCall, getFields) => {
-      const surface = `surface:"${role}_message"`;
-      const matches = (source) => source.includes(surface) && writeCall.test(source);
-      const register = role === "user" ? rawCopy : copyOptions;
-      register(
-        label,
-        matches,
-        (button) => {
-          const fn = declared(button, label, matches);
-          const source = declarations(button)[fn].toString();
-          const write = single([...source.matchAll(new RegExp(writeCall, "g"))], "写入消息内容");
-          const start = source.lastIndexOf(surface, write.index);
-          if (start < 0) throw new Error("复制操作未匹配");
-          const body = source.indexOf(";", start) + 1;
-          if (!body || body > write.index) throw new Error("复制操作未匹配");
-          let click = source.slice(body, write.index);
-          if (role === "user") {
-            const [, payload] = write;
-            click = `const ${payload}=checkerCopy.current?.()??(()=>{${click};return ${payload}})()`;
-          } else {
-            for (const [name, value] of getFields(write)) {
-              const [assignment] = single(
-                [
-                  ...click.matchAll(
-                    new RegExp(`(?:(?:^|;)(?:let|const|var) |,)${RegExp.escape(name)}=(?!=)`, "g"),
-                  ),
-                ],
-                label,
-              );
-              click = click.replace(assignment, () => `${assignment}checkerText!=null?${value}:`);
-            }
-            click = `const checkerText=checkerCopy.current?.();${click}`;
-          }
-          const [, props] = source.match(/^function [\w$]+\(([\w$]+)\)/);
+          const [, images] = single([...turn.matchAll(/imageItems:([\w$]+)/g)], "轮次图片");
           replace(
-            button,
-            source,
-            source
-              .slice(0, body)
-              .replace("{", () => `{const checkerCopy=${api}.useMessageCopy(${props});`) +
-              click +
-              source.slice(write.index),
+            messages,
+            condition,
+            `${check}(${turnValue},${api}.hasMessageActions(${assistant},${images}))`,
+          );
+          append(
+            messages,
+            `${renderActions}=${api}.messageActions(${renderActions});${renderTurn}=${api}.turnActions(${renderTurn},()=>${renderActions});`,
           );
         },
-        "chat",
+        {
+          page: "chat",
+          use: usesEarly,
+          after: [reactModule, turnCondition, copyModule, actionRowModule],
+        },
       );
-    };
-    copyButton("用户消息复制按钮", "user", /;\(0,[\w$]+\.[\w$]+\)\(([\w$]+),[\w$]+\)\.then\(/);
-    copyButton(
-      "助手消息复制按钮",
-      "assistant",
-      /\(0,[\w$]+\.[\w$]+\)\([^,;{}]*\{((?:"text\/(?:plain|html)":[\w$]+,?){2})\},[\w$]+\)\.then\(/,
-      ([, formats]) =>
-        [...formats.matchAll(/"text\/(plain|html)":([\w$]+)/g)].map(([, format, name]) => [
-          name,
-          format === "plain" ? "checkerText" : "null",
-        ]),
-    );
-    messageInfo(
-      "消息时间格式模块",
-      (source) =>
-        source.includes("weekdayFormat:") &&
-        source.includes("weekday:") &&
-        source.includes(".formatDate("),
-      (time) => {
-        const format = exported(
-          time,
-          "消息时间格式接口",
-          (source) =>
-            source.includes("weekdayFormat:") &&
-            source.includes("weekday:") &&
-            source.includes(".formatDate("),
-        );
-        wrap(time, format, `${api}.timeFormat`);
-      },
-      "chat",
-    );
+    }
 
-    messageInfo(
-      "消息时间模块",
-      (source) => source.includes("nowMs:") && source.includes("weekdayFormat:"),
-      (time) => {
-        const render = exported(
-          time,
-          "消息时间组件",
-          (source) => source.includes("sentAtMs:") && source.includes("weekdayFormat:"),
-        );
-        wrap(time, render, `${api}.time`);
-        time.bindings.messageTime = [time.id, render.exportName];
-      },
-      "chat",
-    );
+    {
+      const useApprovalEnabled = createStoreHook(
+        CHATGPT_APPROVAL_EVENT,
+        () => chatgptApprovalEnabled,
+      );
+      bridge.approval = (fn) =>
+        function (props) {
+          const enabled = useApprovalEnabled();
+          const item = native.useMemo(() => {
+            if (!enabled) return props.item;
+            const request = props.item.request;
+            const body = request?.body;
+            const actions = body?.actions ?? [];
+            const action = actions.find(
+              (candidate) =>
+                candidate.name !== "approve_for_me" && (candidate.allow_once ?? candidate.allow),
+            );
+            const allow = action?.allow_once ?? action?.allow;
+            if (allow?.target_message_id == null) return props.item;
+            const elicitation = body.codex_mcp_elicitation;
+            return {
+              ...props.item,
+              allowTargetMessageId: allow.target_message_id,
+              request: {
+                ...request,
+                body: {
+                  ...body,
+                  actions: [
+                    {
+                      ...action,
+                      name: "allow_once",
+                      allow,
+                      split_action_options: [],
+                    },
+                  ],
+                  codex_mcp_elicitation:
+                    elicitation == null
+                      ? elicitation
+                      : { ...elicitation, approval: { persist: [] } },
+                },
+              },
+            };
+          }, [props.item, enabled]);
+          const card = fn(item === props.item ? props : { ...props, item });
+          const target = item === props.item ? null : item.allowTargetMessageId;
+          const status = native.useValue(
+            target == null ? null : native.status,
+            props.conversationId,
+          );
+          const attempted = native.useRef(null);
+          const actions = target == null ? null : card.props.actions;
+          const automatic =
+            target != null && status != null && status !== "error" && !actions.approveDisabled;
+          const hidden = automatic && (attempted.current !== target || actions.isLoading);
+          native.useEffect(() => {
+            if (
+              !automatic ||
+              status !== "idle" ||
+              actions.isLoading ||
+              attempted.current === target
+            ) {
+              return;
+            }
+            attempted.current = target;
+            actions.onApprove();
+          }, [automatic, actions, target, status]);
+          return hidden ? null : card;
+        };
 
-    planModule(
-      "账号会员模块",
-      (source) => source.includes("readAccounts") && source.includes("queryClient.fetchQuery"),
-      (accounts) => {
-        const readAccounts = exported(
-          accounts,
-          "账号会员接口",
-          (source) => source.includes("readAccounts") && source.includes("queryClient.fetchQuery"),
-        );
-        wrap(
-          accounts,
-          readAccounts,
-          `(original=>async function(...args){const result=await original(...args),plan=${fakePlan};return plan?{...result,accounts:result.accounts.map(account=>({...account,plan_type:plan}))}:result})`,
-        );
-      },
-    );
+      patchSource(
+        "授权组件模块",
+        (source) =>
+          source.includes(".codex_mcp_elicitation?.kind") &&
+          source.includes("approveDisabled:") &&
+          source.includes("connectionRequired"),
+        (approval) => {
+          const render = declared(
+            approval,
+            "授权组件",
+            (source) =>
+              source.includes("scopedApproveAction:") && source.includes("approveDisabled:"),
+          );
+          append(approval, `${render}=${api}.approval(${render});`);
+        },
+        {
+          page: "chat",
+          use: (items) => items.approval,
+          after: [subscriptionModule, contentModule],
+        },
+      );
+    }
 
-    usedBy((items) => chatgptPasteMode === "auto" && items.paste)(
-      "输入长度模块",
-      (source) =>
-        source.includes("isPromptTooLong:") && source.includes(".view.state.doc.content.size"),
-      (composer) => {
-        const [call, check, limit, controller] = single(
-          [
-            ...composer.source.matchAll(
-              /(\(0,[\w$]+\.[\w$]+\)|[\w$]+)\(([\w$]+),([\w$]+)\.view\.state\.doc\.content\.size\)/g,
-            ),
-          ],
-          "输入长度判断",
-        );
-        replace(
-          composer,
-          call,
-          `${check}(${api}.promptLimit(${controller},${limit}),${controller}.view.state.doc.content.size)`,
-        );
-        append(composer, `${api}.register({isPromptTooLong:${check}});`);
-      },
-    );
+    {
+      bridge.analysis = (fn) =>
+        function (props) {
+          return native.createElement(
+            fn,
+            chatgptAutoCollapseEnabled ? { ...props, defaultExpanded: false } : props,
+          );
+        };
 
-    pasteModule(
-      "文本粘贴模块",
-      (source) => source.includes("handlePaste(") && source.includes('emit("pasted-text",'),
-      (editor) => {
-        const [, view] = single(
-          [...editor.source.matchAll(/handlePaste\(([\w$]+),/g)],
-          "粘贴处理入口",
-        );
-        const [create, start, props] = single(
-          [...editor.source.matchAll(/\b(new [\w$.]+\([^,()]*,)([\w$]+)\)/g)].filter(
-            ([, , props]) =>
-              new RegExp(`(?<![\\w$.])${RegExp.escape(props)}\\.handlePaste\\b`).test(
-                editor.source,
+      patchSource(
+        "分析内容模块",
+        (source) => source.includes('"chatgpt.pythonExecution.status"'),
+        (analysis) => {
+          const activity = declared(
+            analysis,
+            "分析内容组件",
+            (source) =>
+              source.includes("defaultExpanded:") &&
+              source.includes(".code.length") &&
+              source.includes(".output.length"),
+          );
+          append(analysis, `${activity}=${api}.analysis(${activity});`);
+        },
+        { page: "chat", use: (items) => items.collapse },
+      );
+    }
+
+    {
+      const usesPlan = (items) => items.plan;
+      const currentFakePlan = () =>
+        localStorage.getItem(CHATGPT_FAKE_PLAN_ENABLED_KEY) === "true"
+          ? localStorage.getItem(CHATGPT_FAKE_PLAN_KEY) || "pro"
+          : "";
+      bridge.fakePlanAccounts = (result) => {
+        const plan = currentFakePlan();
+        return !plan || !result?.accounts
+          ? result
+          : {
+              ...result,
+              accounts: Object.fromEntries(
+                Object.entries(result.accounts).map(([id, entry]) => [
+                  id,
+                  { ...entry, account: { ...entry.account, plan_type: plan } },
+                ]),
               ),
-          ),
-          "编辑器粘贴配置",
-        );
-        replace(editor, create, `${start}${api}.paste(${props}))`);
-        const [condition, size, threshold] = single(
-          [
-            ...editor.source.matchAll(
-              /(Math\.max\([\w$]+\.length,[\w$]+\?\.length\?\?0\))>=([\w$]+\.[\w$]+)(?=&&[\w$]+\.emit\("pasted-text",)/g,
-            ),
-          ],
-          "粘贴文本长度",
-        );
-        replace(editor, condition, `${size}>=${api}.clipboardThreshold(${view},${threshold})`);
-      },
-    );
+            };
+      };
+      bridge.fakeDocumentAuth = (fn) =>
+        function (...args) {
+          const auth = fn.apply(this, args);
+          const plan = currentFakePlan();
+          return !plan || auth == null
+            ? auth
+            : {
+                ...auth,
+                planType: plan,
+                targetingAccount:
+                  auth.targetingAccount == null
+                    ? auth.targetingAccount
+                    : { ...auth.targetingAccount, planType: plan },
+              };
+        };
 
-    pasteModule(
-      "粘贴附件模块",
-      (source) =>
-        source.includes("chatgptConversations.bigPaste.fileName") &&
-        source.includes("addPastedTextHandler"),
-      (composer) => {
-        const name = declared(composer, "粘贴附件处理", (source) =>
-          source.includes("chatgptConversations.bigPaste.fileName"),
-        );
-        const source = declarations(composer)[name].toString();
-        const paste = { source };
-        const [, event] = single(
-          [
-            ...source.matchAll(
-              /\{text:[\w$]+,markdown:[\w$]+,codeBlockLanguage:[\w$]+\}=([\w$]+)/g,
-            ),
-          ],
-          "粘贴文本参数",
-        );
-        const [condition, threshold, size] = single(
-          [...source.matchAll(/null!=([\w$]+)&&\(\1<=0\|\|([\w$]+)<\1\)/g)],
-          "粘贴附件长度",
-        );
-        const effective = `${api}.pasteThreshold(${event},${threshold})`;
-        replace(paste, condition, `null!=${effective}&&(${effective}<=0||${size}<${effective})`);
-        const [minimumCondition, minimum] = single(
-          [...source.matchAll(new RegExp(`${RegExp.escape(size)}<([\\w$]+\\.[\\w$]+)`, "g"))],
-          "粘贴附件起始长度",
-        );
-        replace(paste, minimumCondition, `${size}<${api}.pasteThreshold(${event},${minimum})`);
-        replace(paste, `null==${threshold}`, `null==${effective}`);
-        const [, controller, listener] = single(
-          [...source.matchAll(/([\w$]+)\.addPastedTextHandler\(([\w$]+)\)/g)],
-          "粘贴附件监听",
-        );
-        const [callback, argument] = single(
-          [
-            ...source.matchAll(
-              new RegExp(`(?<![\\w$])${RegExp.escape(listener)}=([\\w$]+)=>`, "g"),
-            ),
-          ],
-          "粘贴附件回调",
-        );
-        replace(paste, callback, `${listener}=${api}.pasteHandler(${controller},${argument}=>`);
-        replace(
-          paste,
-          `;return ${controller}.addPastedTextHandler(${listener})`,
-          `);return ${controller}.addPastedTextHandler(${listener})`,
-        );
-        replace(
-          paste,
-          `${controller}.removePastedTextHandler(${listener})`,
-          `${api}.removePasteHandler(${controller},${listener})`,
-        );
-        const [restore, available, text] = single(
-          [...source.matchAll(/text:(\(0,[\w$]+\.[\w$]+\)\(([\w$]+)\.length\))\?\2:void 0/g)],
-          "粘贴文本回填",
-        );
-        replace(
-          paste,
-          restore,
-          `text:(${available}||${api}.pasteMode(${event})!=="native"&&${text}.length<${minimum})?${text}:void 0`,
-        );
-        replace(composer, source, paste.source);
-      },
-    );
-
-    planModule(
-      "完整账号模块",
-      (source) =>
-        source.includes("Account check is missing membership metadata") &&
-        source.includes('"/accounts/check/{version}"'),
-      (fullAccounts) => {
-        const result = single(
-          [...fullAccounts.source.matchAll(/([\w$]+)\?\.\(([\w$]+)\),\2(?![\w$])/g)],
-          "完整账号查询结果",
-        );
-        replace(
-          fullAccounts,
-          result[0],
-          `${result[1]}?.(${result[2]}),((result,plan)=>plan?{...result,accounts:Object.fromEntries(Object.entries(result.accounts).map(([id,entry])=>[id,{...entry,account:{...entry.account,plan_type:plan}}]))}:result)(${result[2]},${fakePlan})`,
-        );
-      },
-    );
-
-    planModule(
-      "账号会话模块",
-      (source) =>
-        source.includes("getBrowserChatGptDocumentAuth:") &&
-        source.includes("readChatGptTokenClaims:"),
-      (auth) => {
-        const documentAuth = exported(auth, "账号会话接口", "getBrowserChatGptDocumentAuth");
-        wrap(
-          auth,
-          documentAuth,
-          `(original=>function(...args){const auth=original(...args),plan=${fakePlan};return !plan||auth==null?auth:{...auth,planType:plan,targetingAccount:auth.targetingAccount==null?auth.targetingAccount:{...auth.targetingAccount,planType:plan}}})`,
-        );
-      },
-    );
-    return { patches, bindings };
-  }
-
-  function createChatgptModuleData() {
-    const single = (items, label) => {
-      if (items.length !== 1) throw new Error(`${label}匹配到 ${items.length} 个结果`);
-      return items[0];
-    };
-    return [
-      {
-        label: "会员类型",
-        use: (items) => items.plan,
-        predicate: (source) =>
+      hook(
+        "会员类型",
+        (source) =>
           source.includes('.FREE="free"') &&
           source.includes('.PRO="pro"') &&
           source.includes('.EDUCATION_CBP="education"'),
-        read(exports) {
-          const planEnum = single(
-            Object.values(exports).filter(
-              (value) => value?.FREE === "free" && value?.PRO === "pro",
-            ),
+        (exportsObject) => {
+          const [, planEnum] = findExport(
+            exportsObject,
             "会员枚举",
+            (value) => value?.FREE === "free" && value?.PRO === "pro",
           );
           chatgptPlanTypes = Object.values(planEnum);
           updateChatgptFakePlanControls();
         },
-      },
-    ];
+        { use: usesPlan, eager: true },
+      );
+
+      wrap(
+        "账号会员模块",
+        (source) => source.includes("readAccounts") && source.includes("queryClient.fetchQuery"),
+        (source) => source.includes("readAccounts") && source.includes("queryClient.fetchQuery"),
+        (fn) =>
+          async function (...args) {
+            const result = await fn.apply(this, args);
+            const plan = currentFakePlan();
+            return plan
+              ? {
+                  ...result,
+                  accounts: result.accounts.map((account) => ({ ...account, plan_type: plan })),
+                }
+              : result;
+          },
+        { use: usesPlan },
+      );
+
+      patchSource(
+        "完整账号模块",
+        (source) =>
+          source.includes("Account check is missing membership metadata") &&
+          source.includes('"/accounts/check/{version}"'),
+        (fullAccounts) => {
+          const result = single(
+            [...fullAccounts.source.matchAll(/([\w$]+)\?\.\(([\w$]+)\),\2(?![\w$])/g)],
+            "完整账号查询结果",
+          );
+          replace(
+            fullAccounts,
+            result[0],
+            `${result[1]}?.(${result[2]}),${api}.fakePlanAccounts(${result[2]})`,
+          );
+        },
+        { use: usesPlan },
+      );
+
+      patchSource(
+        "账号会话模块",
+        (source) =>
+          source.includes("getBrowserChatGptDocumentAuth:") &&
+          source.includes("readChatGptTokenClaims:"),
+        (auth) => {
+          const getters = parseExportGetters(auth.source);
+          const fnName = getters.getBrowserChatGptDocumentAuth;
+          if (!fnName) throw new Error("账号会话接口未匹配");
+          append(auth, `${fnName}=${api}.fakeDocumentAuth(${fnName});`);
+        },
+        { use: usesPlan },
+      );
+    }
+
+    return { entries, resetComponents };
   }
 
   function getChatgptPage(pathname = pageWindow.location.pathname) {
@@ -3463,11 +3799,7 @@
     }
   }
 
-  let chatgptFakePlanValue = isChatgptMode
-    ? localStorage.getItem(CHATGPT_FAKE_PLAN_KEY) || "pro"
-    : "pro";
-  let chatgptFakePlanEnabled =
-    isChatgptMode && localStorage.getItem(CHATGPT_FAKE_PLAN_ENABLED_KEY) === "true";
+
 
   function updateChatgptRuntimeModelOptions(
     selectedModelValue = undefined,
@@ -3590,12 +3922,15 @@
     ];
     const loading = state?.loading ?? [];
     const pending = state?.pending ?? ["原生路由入口"];
+    const refreshItems = state?.refresh ?? [];
     const refresh =
       chatgptModuleInjectionEnabled !== chatgptModuleInjectionStarted
         ? chatgptModuleInjectionEnabled
           ? `刷新页面后启用模块注入：\n${items}`
           : "刷新页面后关闭模块注入。"
-        : null;
+        : refreshItems.length
+          ? `刷新页面后启用：\n${refreshItems.map((item) => `• ${item}`).join("\n")}`
+          : null;
     let label = "未完成";
     let color = "#bbbbbb";
     if (errors.length) {
