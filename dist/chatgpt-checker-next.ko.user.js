@@ -4,7 +4,7 @@
 // @homepage     https://github.com/hypn4/chatgpt-checker-next
 // @author       zetaloop, hypn4 (한국어 현지화)
 // @icon         data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+PHBhdGggZmlsbD0iIzJjM2U1MCIgZD0iTTMyIDJDMTUuNDMyIDIgMiAxNS40MzIgMiAzMnMxMy40MzIgMzAgMzAgMzAgMzAtMTMuNDMyIDMwLTMwUzQ4LjU2OCAyIDMyIDJ6bTAgNTRjLTEzLjIzMyAwLTI0LTEwLjc2Ny0yNC0yNFMxOC43NjcgOCAzMiA4czI0IDEwLjc2NyAyNCAyNFM0NS4yMzMgNTYgMzIgNTZ6Ii8+PHBhdGggZmlsbD0iIzNkYzJmZiIgZD0iTTMyIDEyYy0xMS4wNDYgMC0yMCA4Ljk1NC0yMCAyMHM4Ljk1NCAyMCAyMCAyMCAyMC04Ljk1NCAyMC0yMFM0My4wNDYgMTIgMzIgMTJ6bTAgMzZjLTguODM3IDAtMTYtNy4xNjMtMTYtMTZzNy4xNjMtMTYgMTYtMTYgMTYgNy4xNjMgMTYgMTZTNDAuODM3IDQ4IDMyIDQ4eiIvPjxwYXRoIGZpbGw9IiMwMGZmN2YiIGQ9Ik0zMiAyMGMtNi42MjcgMC0xMiA1LjM3My0xMiAxMnM1LjM3MyAxMiAxMiAxMiAxMi01LjM3MyAxMi0xMlMzOC42MjcgMjAgMzIgMjB6bTAgMjBjLTQuNDE4IDAtOC0zLjU4Mi04LThzMy41ODItOCA4LTggOCAzLjU4MiA4IDgtMy41ODIgOC04IDh6Ii8+PGNpcmNsZSBmaWxsPSIjZmZmIiBjeD0iMzIiIGN5PSIzMiIgcj0iNCIvPjwvc3ZnPg==
-// @version      5.8.0.0
+// @version      5.8.0.1
 // @description  ChatGPT와 Codex의 계정, 사용량 및 서비스 정보를 확인합니다.
 // @match        *://chatgpt.com/*
 // @grant        GM_addElement
@@ -472,7 +472,7 @@
         try {
           callback(args, result);
         } catch (error) {
-          reportChatgptOperationFailure("读取原生状态", error);
+          reportChatgptOperationFailure("네이티브 상태 읽기", error);
         }
         return result;
       }
@@ -555,12 +555,12 @@
             };
             updateChatgptLocaleInfo();
           } catch (error) {
-            reportChatgptOperationFailure("读取地区与时区", error);
+            reportChatgptOperationFailure("지역 및 시간대 읽기", error);
           }
         });
         watchedEnvironmentScope = scope;
       } catch (error) {
-        reportChatgptOperationFailure("订阅地区与时区", error);
+        reportChatgptOperationFailure("지역 및 시간대 변경 구독", error);
       }
     };
     const applyOrigin = (conversation) => {
@@ -897,7 +897,7 @@
               return { failed: true };
             }
             componentDidCatch(error) {
-              reportChatgptOperationFailure("渲染增强组件", error);
+              reportChatgptOperationFailure("확장 컴포넌트 렌더링", error);
             }
             render() {
               return this.state.failed ? (this.props.fallback ?? null) : this.props.children;
@@ -1872,7 +1872,7 @@
         if (active && activeControl() === active && active.conversationId === conversationId) {
           active.error = String(error);
           scheduleState();
-        } else reportChatgptOperationFailure("切换模型", error);
+        } else reportChatgptOperationFailure("모델 전환", error);
       }
     });
     pageWindow.navigation.addEventListener("currententrychange", scheduleState);
@@ -2108,7 +2108,7 @@
     );
     const readsScope = (source) =>
       source.includes(".useMemo)") && source.includes(".chain=") && source.includes(".value=");
-    const scopeModule = module("状态作用域模块", readsScope, (scopes) => {
+    const scopeModule = module("상태 스코프 모듈", readsScope, (scopes) => {
       const useScope = exported(scopes, "상태 스코프 인터페이스", readsScope);
       scopes.bindings.useScope = [scopes.id, useScope.exportName];
       wrap(scopes, useScope, `${api}.scope`);
@@ -2116,13 +2116,13 @@
     const subscriptionModule = usedBy((items, page) =>
       page === "dot" ? items.model : page === "chat" && (items.approval || items.links),
     )(
-      "状态订阅模块",
+      "상태 구독 모듈",
       (source) =>
         source.includes(".createSubscriberStore(") && source.includes(".useSyncExternalStore)"),
       (state) => {
         const selector = declared(
           state,
-          "状态订阅选项",
+          "상태 구독 옵션",
           (source) => source.includes(".cacheKey") && source.includes(".enabled"),
         );
         const options = new RegExp(
@@ -2226,7 +2226,7 @@
         ],
         "사이드바 라우팅 테이블",
       );
-      routes.bindings.sidebarRoutes = imported(routes, table, "侧栏路由表导入");
+      routes.bindings.sidebarRoutes = imported(routes, table, "사이드바 라우팅 테이블 가져오기");
     });
 
     for (const [name, label, predicate, resolve] of [
@@ -2363,7 +2363,7 @@
           ],
           "대화 ID 상태",
         );
-        page.bindings.serverId = imported(page, selector, "会话 ID 状态导入");
+        page.bindings.serverId = imported(page, selector, "대화 ID 상태 가져오기");
         wrap(page, view, `${api}.chatView`);
       },
       "chat",
@@ -2517,7 +2517,7 @@
     const checksTurn = (source) =>
       source.includes(".suppressTurnActions") && /"in_progress"!==[\w$]+\.status/.test(source);
     const turnCondition = earlyActions(
-      "轮次操作栏条件模块",
+      "턴 액션 바 조건 모듈",
       checksTurn,
       (content) => {
         const actions = exported(content, "턴 액션 바 조건", (source) =>
@@ -2961,10 +2961,10 @@
       source.includes("beforeOverflowActions:") &&
       source.includes("trailingActions:");
     const actionRowModule = earlyActions(
-      "原生操作栏组件模块",
+      "네이티브 액션 바 컴포넌트 모듈",
       actionRowProps,
       (row) => {
-        const render = exported(row, "原生操作栏组件", actionRowProps);
+        const render = exported(row, "네이티브 액션 바 컴포넌트", actionRowProps);
         row.bindings.actionRow = [row.id, render.exportName];
       },
       "chat",
@@ -2985,8 +2985,8 @@
       );
     const rawCopy = usedBy((items) => items.raw);
     for (const [register, label, find, field] of [
-      [rawCopy, "用户消息复制入口", userMessage, "copyContentRef:"],
-      [copyOptions, "助手消息复制入口", messageActions, "copyText:"],
+      [rawCopy, "사용자 메시지 복사 진입점", userMessage, "copyContentRef:"],
+      [copyOptions, "어시스턴트 메시지 복사 진입점", messageActions, "copyText:"],
     ]) {
       register(
         label,
@@ -3004,7 +3004,7 @@
       );
     }
     messageInfo(
-      "消息信息模块",
+      "메시지 정보 모듈",
       messageModule,
       (messages) => {
         const user = userMessage(messages),
@@ -3048,7 +3048,7 @@
           `${assignment}(checkerCopyText=${api}.earlyCopyText(${item},${isImage}))?true:`,
         );
         replace(actions, "copyText:", "copyText:checkerCopyText?checkerCopyText:");
-        const row = local(messages, bindings.actionRow, "原生操作栏导入");
+        const row = local(messages, bindings.actionRow, "네이티브 액션 바 가져오기");
         replace(actions, `(${row},{`, `(${api}.actionRow,{`);
         replace(messages, actionsSource, actions.source);
         const renderTurn = declared(messages, "대화 턴", (source) =>
@@ -3087,7 +3087,7 @@
       actionRowModule,
     );
     navigation(
-      "分支菜单模块",
+      "분기 메뉴 모듈",
       (source) =>
         source.includes('id:"chatgptConversations.messageActions.more"') &&
         source.includes('id:"chatgptConversations.messageActions.branchInNewChat"'),
@@ -3252,7 +3252,7 @@
                 editor.source,
               ),
           ),
-          "编辑器粘贴配置",
+          "편집기 붙여넣기 설정",
         );
         replace(editor, create, `${start}${api}.paste(${props}))`);
         const [condition, size, threshold] = single(
@@ -3438,7 +3438,7 @@
     try {
       await pageWindow.__checkerNextRuntimeModelBridge?.refreshAccounts();
     } catch (error) {
-      reportChatgptOperationFailure("更新会员设置", error);
+      reportChatgptOperationFailure("플랜 설정 업데이트", error);
     }
   }
 
