@@ -2310,25 +2310,9 @@
     const stored = localStorage.getItem(PASTE_KEY);
     let pasteMode = Object.hasOwn(PASTE_MODES, stored) ? stored : "auto";
 
-    const usesPaste = (items) => items.paste;
-    const composers = new WeakMap();
-    const wrappedHandlers = new WeakMap();
-    const proxiedClients = new WeakMap();
-    let activePasteMode = null;
-    let activePromptLimit;
-
-    const effectiveThreshold = (mode, fallback) =>
-      mode === "text" ? Infinity : mode === "auto" || mode === "file" ? 1 : fallback;
-
-    const withPasteMode = (mode, fn) => {
-      const prev = activePasteMode;
-      activePasteMode = mode;
-      try {
-        return fn();
-      } finally {
-        activePasteMode = prev;
-      }
-    };
+    const limits = new WeakMap();
+    let filtering = false;
+    let attaching = false;
 
     defineFeature({
       itemKey: "paste",
@@ -2348,11 +2332,11 @@
           </div>`,
         bind(ui) {
           ui.setTooltip(
-            document.getElementById("chatgpt-paste-mode-tooltip"),
+            byId("chatgpt-paste-mode-tooltip"),
             "文本优先：超出模型长度才转为附件。\n仅文本：无论如何都粘贴为文本。\n仅附件：粘贴文本都转附件上传。\n原版：按字数自动决定转为附件。",
           );
           if (!isChatgptMode) return;
-          const select = document.getElementById("chatgpt-paste-mode-select");
+          const select = byId("chatgpt-paste-mode-select");
           if (!(select instanceof HTMLSelectElement)) return;
           select.value = pasteMode;
           select.addEventListener("change", () => {
@@ -2365,192 +2349,162 @@
       },
     });
 
-    wrap(
-      "输入长度模块",
-      (s) => s.includes("Math.ceil(") && s.includes("/4)>") && s.includes('"gpt-5-mini"'),
-      (s) => s.includes("Math.ceil(") && s.includes("/4)>"),
-      (fn) => {
-        native.isPromptTooLong = fn;
-        return function (limit, size) {
-          activePromptLimit = limit;
-          return fn.call(this, limit, size);
-        };
-      },
-      { use: (items) => pasteMode === "auto" && items.paste, provides: ["isPromptTooLong"] },
-    );
+    const editorThreshold = /Math\.max\([^)]+\)>=([\w$.]+)&&[\w$]+\.emit\("pasted-text",/g;
+    const observer =
+      /\(0,([\w$.]+)\)\([\w$]+,([\w$]+=>\(0,[\w$.]+\)\([\w$]+,[\w$]+\.view\.state\.doc\.content\.size\)),"document"\)/g;
+    const usesAttachments = (items) => pasteMode !== "text" && items.paste;
 
-    hook(
-      "文本粘贴模块",
-      (s) => s.includes("inlineMentionIconRegistry:") && s.includes('.emit("pasted-text",'),
-      (exportsObject, source) => {
-        const [, thresholdRef] = single(
+    registerEntry({
+      label: "粘贴附件处理模块",
+      predicate: (s) =>
+        s.includes('"paste-file-support"') &&
+        s.includes(".addPastedTextHandler(") &&
+        s.includes(".view.state.doc.content.size"),
+      use: usesAttachments,
+      imports(source) {
+        const [, observe, select] = single([...source.matchAll(observer)], "编辑器长度订阅");
+        const [, threshold] = single(
+          [...source.matchAll(/\.get\("paste-threshold",([\w$.]+)\)/g)],
+          "附件阈值",
+        );
+        const at = source.indexOf('"paste-file-support"');
+        const setup = source.slice(source.lastIndexOf("uploadReadiness:", at), at);
+        const [, client] = single(
+          [...setup.matchAll(/=\(0,([\w$.]+)\)\(\),\{authMethod:/g)],
+          "粘贴设置",
+        );
+        const [, restore] = single(
           [
             ...source.matchAll(
-              /Math\.max\([^)]+\)>=([\w$]+\.[\w$]+)(?=&&[\w$]+\.emit\("pasted-text",)/g,
+              /pastedText:\{[^;]*?text:\(0,([\w$.]+)\)\([\w$]+\.length\)\?[\w$]+:void 0/g,
             ),
           ],
-          "粘贴附件阈值",
+          "粘贴回填",
         );
-        const [constantsId, thresholdKey] = imported(source, thresholdRef, "粘贴常量模块");
-        const constantsExports = runtimeRequire(constantsId);
-        const defaultThreshold = constantsExports[thresholdKey];
-        Object.defineProperty(constantsExports, thresholdKey, {
-          configurable: true,
-          enumerable: true,
-          get: () => effectiveThreshold(activePasteMode, defaultThreshold),
-        });
-        wrapExport(
-          exportsObject,
-          "编辑器创建接口",
-          (s) => s.includes("inlineMentionIconRegistry:") && s.includes("eventEmitter:"),
-          (fn) =>
-            function (...args) {
-              const editor = fn.apply(this, args);
-              const rawPaste = editor?.view?.props?.handlePaste;
-              if (typeof rawPaste === "function") {
-                editor.view.props.handlePaste = function (view, ...pasteArgs) {
-                  const state = composers.get(view);
-                  if (
-                    !state?.hasHandler ||
-                    pasteMode === "native" ||
-                    (pasteMode === "auto" && !native.isPromptTooLong)
-                  ) {
-                    return rawPaste.call(this, view, ...pasteArgs);
-                  }
-                  const paste = { mode: pasteMode, upload: null };
-                  const dispatch = view.dispatch;
-                  state.paste = paste;
-                  view.dispatch = (tr) => {
-                    if (paste.upload && tr.docChanged) {
-                      const upload = paste.upload;
-                      paste.upload = null;
-                      if (
-                        native.isPromptTooLong(activePromptLimit, tr.doc.content.size) &&
-                        upload()
-                      ) {
-                        return;
-                      }
-                    }
-                    dispatch(tr);
-                  };
-                  try {
-                    return withPasteMode(pasteMode, () => rawPaste.call(this, view, ...pasteArgs));
-                  } finally {
-                    delete state.paste;
-                    view.dispatch = dispatch;
-                  }
-                };
-              }
-              return editor;
-            },
-        );
-      },
-      { use: usesPaste },
-    );
-
-    hook(
-      "编辑器控制器模块",
-      (s) =>
-        s.includes("addPastedTextHandler(") &&
-        s.includes("removePastedTextHandler(") &&
-        s.includes("pastedTextHandlers"),
-      (exportsObject) => {
-        const [, Controller] = findExport(
-          exportsObject,
-          "编辑器控制器类",
-          (v) =>
-            typeof v === "function" && typeof v.prototype?.addPastedTextHandler === "function",
-        );
-        const rawAdd = Controller.prototype.addPastedTextHandler;
-        const rawRemove = Controller.prototype.removePastedTextHandler;
-        Controller.prototype.addPastedTextHandler = function (handler) {
-          const state = composers.get(this.view ?? this) ?? {};
-          state.hasHandler = true;
-          composers.set(this, state);
-          if (this.view) composers.set(this.view, state);
-          let wrapped = wrappedHandlers.get(handler);
-          if (!wrapped) {
-            wrapped = (event, view) => {
-              const paste = composers.get(view ?? this)?.paste;
-              if (!paste) return handler(event, view);
-              if (paste.mode === "auto") {
-                paste.upload = () => withPasteMode("auto", () => handler(event, view));
-                return false;
-              }
-              return withPasteMode(paste.mode, () => handler(event, view));
-            };
-            wrappedHandlers.set(handler, wrapped);
-          }
-          return rawAdd.call(this, wrapped);
-        };
-        Controller.prototype.removePastedTextHandler = function (handler) {
-          const state = composers.get(this.view ?? this);
-          if (state) state.hasHandler = false;
-          return rawRemove.call(this, wrappedHandlers.get(handler) ?? handler);
-        };
-      },
-      { use: usesPaste },
-    );
-
-    const wrapStatsigConfig = (config) =>
-      !config || typeof config.get !== "function"
-        ? config
-        : new Proxy(config, {
-            get: (target, prop, receiver) =>
-              prop !== "get"
-                ? Reflect.get(target, prop, receiver)
-                : (key, fallback) => {
-                    const raw = target.get(key, fallback);
-                    if (!activePasteMode || activePasteMode === "native") return raw;
-                    if (key === "paste-file-support") return activePasteMode !== "text";
-                    return key === "paste-threshold" || key === "paste_threshold"
-                      ? effectiveThreshold(activePasteMode, raw)
-                      : raw;
-                  },
-          });
-
-    wrap(
-      "粘贴实验模块",
-      (s) => s.includes(".useStatsigClient)()") && s.includes("getDynamicConfig:"),
-      (s) => s.endsWith(".client}"),
-      (fn) =>
-        function (...args) {
-          const client = fn.apply(this, args);
-          if (!client || typeof client !== "object") return client;
-          let proxy = proxiedClients.get(client);
-          if (!proxy) {
-            proxy = new Proxy(client, {
-              get(target, prop, receiver) {
-                const val = Reflect.get(target, prop, receiver);
-                if (prop !== "getLayer" && prop !== "getExperiment") return val;
-                return (name, ...rest) => {
-                  const res = val.call(target, name, ...rest);
-                  return activePasteMode &&
-                    activePasteMode !== "native" &&
-                    (name === "1903862752" || name === "1535340810")
-                    ? wrapStatsigConfig(res)
-                    : res;
-                };
+        let minimum;
+        const clients = new WeakMap();
+        return [
+          [
+            observe,
+            (fn) => ({
+              value(controller, read, ...args) {
+                if (controller && read.toString() === select) limits.set(controller.view, read);
+                return fn(controller, read, ...args);
               },
-            });
-            proxiedClients.set(client, proxy);
-          }
-          return proxy;
-        },
-      { use: usesPaste },
-    );
+            }),
+          ],
+          [
+            threshold,
+            (value) => {
+              minimum = value;
+              return { get: () => (attaching ? 1 : value) };
+            },
+          ],
+          [restore, (fn) => ({ value: (len) => fn(attaching ? Math.max(minimum, len) : len) })],
+          [
+            client,
+            (useClient) => ({
+              value(...args) {
+                const raw = useClient(...args);
+                if (!raw) return raw;
+                let view = clients.get(raw);
+                if (!view) {
+                  view = new Proxy(
+                    {},
+                    {
+                      get(_, key) {
+                        if (key !== "getLayer") {
+                          const value = raw[key];
+                          return typeof value === "function" ? value.bind(raw) : value;
+                        }
+                        return (...args) => {
+                          const layer = raw.getLayer(...args);
+                          if (!attaching) return layer;
+                          return Object.create(layer, {
+                            get: {
+                              value: (key, fallback) =>
+                                key === "paste-file-support"
+                                  ? true
+                                  : key === "paste-threshold"
+                                    ? 1
+                                    : layer.get(key, fallback),
+                            },
+                          });
+                        };
+                      },
+                    },
+                  );
+                  clients.set(raw, view);
+                }
+                return view;
+              },
+            }),
+          ],
+        ];
+      },
+    });
 
     wrap(
-      "粘贴回填模块",
-      (s) => s.includes(">=5e3&&") && s.includes("<=25e3"),
-      (s) => s.includes(">=5e3&&") && s.includes("<=25e3"),
-      (fn) =>
-        function (len) {
-          return activePasteMode && activePasteMode !== "native"
-            ? len <= 25_000
-            : fn.call(this, len);
+      "文本粘贴模块",
+      (s) => s.includes("inlineMentionIconRegistry:") && s.includes('.emit("pasted-text",'),
+      (s) => s.includes("inlineMentionIconRegistry:") && s.includes("eventEmitter:"),
+      (create) =>
+        function (...args) {
+          const editor = create.apply(this, args);
+          const { view, eventEmitter } = editor;
+          const handle = view.props.handlePaste;
+          view.props.handlePaste = function (view, ...args) {
+            const mode = pasteMode;
+            const exceeds = limits.get(view);
+            if (mode === "native" || (mode === "auto" && !exceeds))
+              return handle.call(this, view, ...args);
+            const emit = eventEmitter.emit,
+              dispatch = view.dispatch;
+            const previous = filtering;
+            let upload;
+            eventEmitter.emit = function (type, ...args) {
+              if (type !== "pasted-text") return emit.call(this, type, ...args);
+              if (mode === "text") return false;
+              const send = () => {
+                const before = attaching;
+                attaching = true;
+                try {
+                  return emit.call(this, type, ...args);
+                } finally {
+                  attaching = before;
+                }
+              };
+              if (mode === "file") return send();
+              upload = send;
+              return false;
+            };
+            if (mode === "auto")
+              view.dispatch = function (tr) {
+                if (upload && tr.docChanged) {
+                  const send = upload;
+                  upload = null;
+                  if (exceeds({ view: { state: { doc: tr.doc } } }) && send()) return;
+                }
+                return dispatch.call(this, tr);
+              };
+            try {
+              filtering = mode !== "text";
+              return handle.call(this, view, ...args);
+            } finally {
+              filtering = previous;
+              eventEmitter.emit = emit;
+              if (mode === "auto") view.dispatch = dispatch;
+            }
+          };
+          return editor;
         },
-      { use: usesPaste },
+      {
+        use: (items) => items.paste,
+        imports(source) {
+          const [, ref] = single([...source.matchAll(editorThreshold)], "粘贴事件阈值");
+          return [[ref, (value) => ({ get: () => (filtering ? 1 : value) })]];
+        },
+      },
     );
   }
 
