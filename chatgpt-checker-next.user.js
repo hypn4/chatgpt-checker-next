@@ -1260,9 +1260,9 @@
           const serialized = JSON.stringify(state);
           if (serialized === lastState) return;
           lastState = serialized;
-          pageWindow.dispatchEvent(
-            new pageWindow.CustomEvent(CHATGPT_RUNTIME_MODEL_STATE_EVENT, { detail: state }),
-          );
+          chatgptRuntimeModelState = state;
+          if (state.error) reportChatgptFailure(`ChatGPT 运行时模型出错：${state.error}`);
+          updateChatgptRuntimeModelControls();
         });
       };
       const useControl = (scope, value) => {
@@ -1289,6 +1289,7 @@
       };
       const modelOptions = (data) => [
         ...(data?.options ?? []),
+        ...(data?.chatAlphaOptions ?? []),
         ...(data?.internalOptions ?? []),
         ...(data?.versionOptions?.flatMap((version) => version.options) ?? []),
       ];
@@ -1546,15 +1547,31 @@
       );
 
       const conversationStore = /\.set\([\w$.]+,[\w$.]+,[\w$]+\.conversationOrigin\)/;
-      patchSource(
+      let conversationStoreSource;
+      wrap(
         "会话存储模块",
-        (source) => conversationStore.test(source),
-        (conversation) => {
-          const store = declared(conversation, "会话存储接口", (source) =>
-            conversationStore.test(source),
-          );
-          append(conversation, `${store}=${api}.conversation(${store});`);
+        (source) => {
+          const matched = conversationStore.test(source);
+          if (matched) conversationStoreSource = source;
+          return matched;
         },
+        (source) => conversationStore.test(source),
+        (fn) => {
+          const [, serverSelector] = single(
+            [
+              ...conversationStoreSource.matchAll(
+                /previousConversationId:[\w$]+\.get\(([\w$]+\.[\w$]+),[\w$]+\)/g,
+              ),
+            ],
+            "会话 ID 状态",
+          );
+          bindModuleRef(
+            "serverId",
+            imported(conversationStoreSource, serverSelector, "会话 ID 状态导入"),
+          );
+          return bridge.conversation(fn);
+        },
+        { provides: ["serverId"] },
       );
 
       wrap(
@@ -1573,105 +1590,79 @@
           },
       );
 
-      patchSource(
+      bind(
+        "setHome",
         "首页模式模块",
         (source) =>
           source.includes('"codex_composer_mode"') &&
           source.includes('"oai-chat-surface-mode"') &&
           source.includes("persistedMode:"),
-        (home) => {
-          const setHomeName = declared(
-            home,
-            "首页模式接口",
-            (source) => source.includes('"chat"===') && source.includes(".set("),
-          );
-          const homeSource = declarations(home)[setHomeName].toString();
-          const homeGuard = single(
-            [...homeSource.matchAll(/"chat"===([\w$]+)&&([\w$]+)\.get\(([\w$.]+)\)\|\|/g)],
-            "首页模式选择条件",
-          );
-          replace(
-            home,
-            homeSource,
-            homeSource.replace(
-              homeGuard[0],
-              `${api}.homeOrigin()!=="chat"&&"chat"===${homeGuard[1]}&&${homeGuard[2]}.get(${homeGuard[3]})||`,
-            ),
-          );
-          const resolveHomeName = declared(
-            home,
-            "首页模式解析接口",
-            (source) =>
-              source.includes("persistedMode:") && source.includes("workOnlyModeEnabled:"),
-          );
-          const resolveSource = declarations(home)[resolveHomeName].toString();
-          const parameter = single(
-            [...resolveSource.matchAll(/^function(?: [\w$]+)?\(([\w$]+)\)\{/g)],
-            "首页模式参数",
-          )[1];
-          replace(
-            home,
-            resolveSource,
-            resolveSource.replace(
-              "{",
-              `{if(${api}.homeOrigin()==="chat")${parameter}={...${parameter},workOnlyModeEnabled:false};`,
-            ),
-          );
+        (source) => source.includes('"chat"===') && source.includes(".set("),
+      );
+
+      let workPermSource;
+      hook(
+        "工作区权限模块",
+        (source) => {
+          const matched =
+            source.includes('"chatgpt.workspace.feature.chat.disable"') &&
+            source.includes('Unrestricted:"unrestricted"');
+          if (matched) workPermSource = source;
+          return matched;
         },
-        {
-          onExports(exportsObject) {
-            const [, setHome] = findExport(
-              exportsObject,
-              "首页模式接口",
-              matchFunction((source) => source.includes('"chat"===') && source.includes(".set(")),
-            );
-            native.setHome = setHome;
-          },
-          provides: ["setHome"],
+        (exportsObject) => {
+          const [, symbol] = single(
+            [
+              ...workPermSource.matchAll(
+                /([\w$]+)=\(0,[\w$.]+\)\([\w$.]+,[\w$]+=>\{let\{get:[\w$]+\}=[\w$]+;return [\w$]+\([\w$]+\)!==[\w$]+\.Unrestricted\}\)/g,
+              ),
+            ],
+            "工作区限制选择器",
+          );
+          const [exportKey] = single(
+            Object.entries(parseExportGetters(workPermSource)).filter(
+              ([, target]) => target === symbol,
+            ),
+            "工作区限制导出",
+          );
+          const selector = exportsObject[exportKey];
+          if (typeof selector?.resolve !== "function") {
+            throw new Error("工作区限制解析接口未识别");
+          }
+          const patched = new WeakSet();
+          const rawResolve = selector.resolve;
+          selector.resolve = function (...args) {
+            const signal = rawResolve.apply(this, args);
+            if (signal && !patched.has(signal)) {
+              patched.add(signal);
+              const rawGet = signal.get.bind(signal);
+              const rawLatest = signal.latest.bind(signal);
+              signal.get = () => (homeOrigin === "chat" ? false : rawGet());
+              signal.latest = (sentinel) => (homeOrigin === "chat" ? false : rawLatest(sentinel));
+            }
+            return signal;
+          };
         },
       );
 
-      hook(
+      wrap(
         "模型解析模块",
         (source) =>
           source.includes("workspace_model_policy") && source.includes("modelConfigBySlug"),
-        (exportsObject) => {
-          wrapExport(
-            exportsObject,
-            "模型目录解析接口",
-            (source) =>
-              source.includes("modelConfigBySlug:") &&
-              source.includes("internalOptions:") &&
-              source.includes("workspaceModelPolicy:"),
-            (fn) =>
-              function (...args) {
-                return extendModels(fn.apply(this, args));
-              },
-          );
-          const [, resolveModel] = findExport(
-            exportsObject,
-            "模型选项解析接口",
-            matchFunction((source) =>
-              /defaultThinkingEffortByModelSlug\?\.\[[\w$]+\.slug\]/.test(source),
-            ),
-          );
-          const [, modelVersion] = findExport(
-            exportsObject,
-            "模型版本解析接口",
-            matchFunction(
-              (source) =>
-                source.includes("versionOptions?.find") && source.includes(".slugs.includes("),
-            ),
-          );
-          native.resolveModel = resolveModel;
-          native.modelVersion = modelVersion;
-        },
-        { provides: ["resolveModel", "modelVersion"] },
+        (source) =>
+          source.includes("modelConfigBySlug:") &&
+          source.includes("internalOptions:") &&
+          source.includes("workspaceModelPolicy:"),
+        (fn) =>
+          function (...args) {
+            return extendModels(fn.apply(this, args));
+          },
       );
 
       wrap(
         "模型额度模块",
-        (source) => source.includes("using_default_model_slug") && source.includes("model_slug==="),
+        (source) =>
+          source.includes("using_default_model_slug") && source.includes("showAccountUsageBanner:"),
         (source) => source.includes("using_default_model_slug") && source.includes("versionId:"),
         (fn) =>
           function (catalog, model, ...rest) {
@@ -1679,107 +1670,114 @@
           },
       );
 
-      pageWindow.addEventListener(CHATGPT_RUNTIME_MODEL_REQUEST_EVENT, () => {
-        lastState = undefined;
-        scheduleState();
-      });
-      pageWindow.addEventListener(CHATGPT_RUNTIME_MODEL_SET_EVENT, async (event) => {
-        const active = activeControl();
-        const conversationId = active?.conversationId;
-        try {
-          const detail = event.detail;
-          if (active) active.error = null;
+      runtimeModelController = {
+        request() {
+          lastState = undefined;
           scheduleState();
-          if (!active) throw new Error("当前页面的模型控件尚未载入");
-          if (active.kind === "dot") {
-            const settings = {};
-            if (typeof detail.model === "string" && detail.model) settings.model = detail.model;
-            if (Object.hasOwn(detail, "thinkingEffort")) settings.effort = detail.thinkingEffort;
-            if (Object.keys(settings).length === 0) return;
-            const applied = await native
-              .threadClient(active.scope, active.hostId)
-              .updateThreadSettingsForNextTurn(active.conversationId, settings);
-            if (!applied) throw new Error("线程模型设置未应用");
-            return;
-          }
-          if (detail.origin === "chat" || detail.origin === "work") {
-            const conversation = shared.conversations.get(conversationId);
-            if (getChatgptPage() === "chat") {
-              if (!conversation || !shared.appScope) throw new Error("当前会话状态尚未载入");
-              const origin = detail.origin === "work" ? "tpp" : null;
-              origins.set(conversation.id, origin);
-              const serverId = shared.appScope.get(native.serverId, conversation.id);
-              if (serverId) origins.set(serverId, origin);
-              native.setOrigin(shared.appScope, conversation.id, origin);
-              shared.appScope.queryClient.setQueryData(
-                ["chatgpt-conversation", serverId ?? conversation.id],
-                applyOrigin,
-              );
-            } else {
-              if (shared.homeScope?.pathname !== location.pathname) {
-                throw new Error("新会话状态尚未载入");
-              }
-              homeOrigin = detail.origin;
-              native.setHome(shared.homeScope.scope, detail.origin);
-            }
-          }
-          let model;
-          if (typeof detail.model === "string" && detail.model) {
-            const option = native.resolveModel(active.catalog, {
-              slug: detail.model,
-              thinkingEffort: null,
-            });
-            model = {
-              slug: detail.model,
-              thinkingEffort:
-                active.catalog?.defaultThinkingEffortByModelSlug?.[detail.model] ??
-                option?.thinkingEffort ??
-                null,
-              versionId: native.modelVersion(active.catalog, detail.model),
-            };
-          }
-          if (Object.hasOwn(detail, "thinkingEffort")) {
-            model = {
-              ...(model ?? active.selectedModel),
-              thinkingEffort: detail.thinkingEffort,
-            };
-          }
-          if (model) {
-            let efforts = customModels.get(model.slug);
-            if (!efforts) {
-              efforts = new Set();
-              customModels.set(model.slug, efforts);
-            }
-            const effort = model.thinkingEffort ?? null;
-            if (!efforts.has(effort)) {
-              efforts.add(effort);
-              active.scope.queryClient.setQueriesData(
-                {
-                  predicate: ({ queryKey }) =>
-                    ["chatgpt-models", "chatgpt-tpp-models"].includes(queryKey[0]),
-                },
-                (data) => {
-                  const extended = extendModels(data);
-                  return extended === data ? undefined : extended;
-                },
-              );
-            }
-            if (
-              !detail.model &&
-              Object.hasOwn(detail, "thinkingEffort") &&
-              active.onThinkingEffortChange
-            ) {
-              await active.onThinkingEffortChange(detail.thinkingEffort);
-            } else await active.onModelChange(model);
-          }
-          scheduleState();
-        } catch (error) {
-          if (active && activeControl() === active && active.conversationId === conversationId) {
-            active.error = String(error);
+        },
+        async apply(detail) {
+          const active = activeControl();
+          const conversationId = active?.conversationId;
+          try {
+            if (active) active.error = null;
             scheduleState();
-          } else reportChatgptOperationFailure("切换模型", error);
-        }
-      });
+            if (!active) throw new Error("当前页面的模型控件尚未载入");
+            if (active.kind === "dot") {
+              const settings = {};
+              if (typeof detail.model === "string" && detail.model) settings.model = detail.model;
+              if (Object.hasOwn(detail, "thinkingEffort")) settings.effort = detail.thinkingEffort;
+              if (Object.keys(settings).length === 0) return;
+              const applied = await native
+                .threadClient(active.scope, active.hostId)
+                .updateThreadSettingsForNextTurn(active.conversationId, settings);
+              if (!applied) throw new Error("线程模型设置未应用");
+              return;
+            }
+            if (detail.origin === "chat" || detail.origin === "work") {
+              const conversation = shared.conversations.get(conversationId);
+              if (getChatgptPage() === "chat") {
+                if (!conversation || !shared.appScope) throw new Error("当前会话状态尚未载入");
+                const origin = detail.origin === "work" ? "tpp" : null;
+                origins.set(conversation.id, origin);
+                const serverId = shared.appScope.get(native.serverId, conversation.id);
+                if (serverId) origins.set(serverId, origin);
+                native.setOrigin(shared.appScope, conversation.id, origin);
+                shared.appScope.queryClient.setQueryData(
+                  ["chatgpt-conversation", serverId ?? conversation.id],
+                  applyOrigin,
+                );
+              } else {
+                if (shared.homeScope?.pathname !== location.pathname) {
+                  throw new Error("新会话状态尚未载入");
+                }
+                homeOrigin = detail.origin;
+                native.setHome(shared.homeScope.scope, detail.origin);
+              }
+            }
+            let model;
+            if (typeof detail.model === "string" && detail.model) {
+              const versions = active.catalog?.versionOptions ?? [];
+              const version =
+                versions.find(
+                  (item) => item.id === "latest" && item.slugs?.includes(detail.model),
+                ) ?? versions.find((item) => item.slugs?.includes(detail.model));
+              const defaultEffort =
+                active.catalog?.defaultThinkingEffortByModelSlug?.[detail.model] ?? null;
+              const options = modelOptions(active.catalog);
+              const option =
+                options.find(
+                  (item) =>
+                    item.slug === detail.model && (item.thinkingEffort ?? null) === defaultEffort,
+                ) ?? options.find((item) => item.slug === detail.model);
+              model = {
+                slug: detail.model,
+                thinkingEffort: defaultEffort ?? option?.thinkingEffort ?? null,
+                versionId: version?.id ?? null,
+              };
+            }
+            if (Object.hasOwn(detail, "thinkingEffort")) {
+              model = {
+                ...(model ?? active.selectedModel),
+                thinkingEffort: detail.thinkingEffort,
+              };
+            }
+            if (model) {
+              let efforts = customModels.get(model.slug);
+              if (!efforts) {
+                efforts = new Set();
+                customModels.set(model.slug, efforts);
+              }
+              const effort = model.thinkingEffort ?? null;
+              if (!efforts.has(effort)) {
+                efforts.add(effort);
+                active.scope.queryClient.setQueriesData(
+                  {
+                    predicate: ({ queryKey }) =>
+                      ["chatgpt-models", "chatgpt-tpp-models"].includes(queryKey[0]),
+                  },
+                  (data) => {
+                    const extended = extendModels(data);
+                    return extended === data ? undefined : extended;
+                  },
+                );
+              }
+              if (
+                !detail.model &&
+                Object.hasOwn(detail, "thinkingEffort") &&
+                active.onThinkingEffortChange
+              ) {
+                await active.onThinkingEffortChange(detail.thinkingEffort);
+              } else await active.onModelChange(model);
+            }
+            scheduleState();
+          } catch (error) {
+            if (active && activeControl() === active && active.conversationId === conversationId) {
+              active.error = String(error);
+              scheduleState();
+            } else reportChatgptOperationFailure("切换模型", error);
+          }
+        },
+      };
       pageWindow.navigation.addEventListener("currententrychange", scheduleState);
     }
 
@@ -4004,21 +4002,7 @@
 
   function requestChatgptRuntimeModelState() {
     if (!isChatgptMode || !chatgptModuleInjectionStarted) return;
-    pageWindow.dispatchEvent(new pageWindow.CustomEvent(CHATGPT_RUNTIME_MODEL_REQUEST_EVENT));
-  }
-
-  if (isChatgptMode) {
-    pageWindow.addEventListener(CHATGPT_RUNTIME_MODEL_STATE_EVENT, (event) => {
-      if (!event.detail || typeof event.detail !== "object") {
-        reportChatgptFailure("ChatGPT 运行时模型返回了无效状态。");
-        return;
-      }
-      chatgptRuntimeModelState = event.detail;
-      if (event.detail.error) {
-        reportChatgptFailure(`ChatGPT 运行时模型出错：${event.detail.error}`);
-      }
-      updateChatgptRuntimeModelControls();
-    });
+    runtimeModelController?.request();
   }
 
   function formatChatgptConversation(turns, conversationId) {
@@ -4709,9 +4693,7 @@
 
       function apply(detail) {
         if (!chatgptModuleInjectionStarted) return;
-        pageWindow.dispatchEvent(
-          new pageWindow.CustomEvent(CHATGPT_RUNTIME_MODEL_SET_EVENT, { detail }),
-        );
+        void runtimeModelController?.apply(detail);
       }
 
       function bindCustomOption(select, promptText, onChange) {
