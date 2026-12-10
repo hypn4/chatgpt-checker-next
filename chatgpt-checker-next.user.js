@@ -4237,6 +4237,6 @@
   });
   (function observeBody() {
     if (!document.body) requestAnimationFrame(observeBody);
-    else domGuard.observe(document.body, { childList: true, subtree: true });
+    else domGuard.observe(document.body, { childList: true });
   })();
 })();
