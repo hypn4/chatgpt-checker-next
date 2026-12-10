@@ -3333,24 +3333,49 @@
     let planTypes = null;
 
     const usesPlan = (items) => items.plan;
-    const currentFakePlan = () =>
-      localStorage.getItem(FAKE_PLAN_ENABLED_KEY) === "true"
-        ? localStorage.getItem(FAKE_PLAN_KEY) || "pro"
-        : "";
+    const currentFakePlan = () => (fakePlanEnabled ? fakePlan : "");
+
+    const planEnumEntry = registerEntry({
+      label: "会员类型",
+      predicate: (s) =>
+        s.includes('.FREE="free"') &&
+        s.includes('.PRO="pro"') &&
+        s.includes('.EDUCATION_CBP="education"'),
+      use: usesPlan,
+      onDiscover: () => {
+        if (isPanelVisible) renderFakePlanControls();
+      },
+    });
+
+    const loadPlanTypes = () => {
+      if (planTypes || !runtimeRequire || !planEnumEntry.id || planEnumEntry.multi) return;
+      try {
+        planTypes = Object.values(
+          findExport(
+            runtimeRequire(planEnumEntry.id),
+            "会员枚举",
+            (v) => v?.FREE === "free" && v?.PRO === "pro",
+          )[1],
+        );
+      } catch (error) {
+        planEnumEntry.error = `读取会员类型失败：${error}`;
+      }
+    };
 
     const renderFakePlanControls = () => {
-      const select = document.getElementById("chatgpt-fake-plan-select");
-      const toggle = document.getElementById("chatgpt-fake-plan-toggle");
+      loadPlanTypes();
+      const select = byId("chatgpt-fake-plan-select");
+      const toggle = byId("chatgpt-fake-plan-toggle");
       if (!(select instanceof HTMLSelectElement)) return;
-      const valid = planTypes?.includes(fakePlan);
+      const valid = Boolean(planTypes?.includes(fakePlan));
       const opts = (planTypes ?? []).map((plan) => createOption(plan));
       if (!valid) opts.unshift(createOption("", planTypes ? "请选择" : "读取中…", true));
       select.replaceChildren(...opts);
       select.value = valid ? fakePlan : "";
       select.disabled = !planTypes;
       if (toggle instanceof HTMLInputElement) {
-        toggle.checked = Boolean(valid && fakePlanEnabled);
-        toggle.disabled = !valid;
+        toggle.checked = fakePlanEnabled && (!planTypes || valid);
+        toggle.disabled = !valid && !fakePlanEnabled;
       }
     };
 
@@ -3375,6 +3400,7 @@
     defineFeature({
       itemKey: "plan",
       active: () => fakePlanEnabled && `假装会员：${fakePlan}`,
+      onPanelOpen: renderFakePlanControls,
       row: {
         html: (ui) => `
           <div id="chatgpt-fake-plan-container" class="checker-next-row">
@@ -3382,13 +3408,10 @@
             ${ui.toggleSwitch("chatgpt-fake-plan")}
           </div>`,
         bind(ui) {
-          ui.setTooltip(
-            document.getElementById("chatgpt-fake-plan-tooltip"),
-            "可能导致功能异常，不影响模型列表。",
-          );
+          ui.setTooltip(byId("chatgpt-fake-plan-tooltip"), "可能导致功能异常，不影响模型列表。");
           if (!isChatgptMode) return;
-          const select = document.getElementById("chatgpt-fake-plan-select");
-          const toggle = document.getElementById("chatgpt-fake-plan-toggle");
+          const select = byId("chatgpt-fake-plan-select");
+          const toggle = byId("chatgpt-fake-plan-toggle");
           if (!(select instanceof HTMLSelectElement) || !(toggle instanceof HTMLInputElement)) {
             return;
           }
@@ -3401,42 +3424,12 @@
           });
           toggle.addEventListener("change", () => {
             fakePlanEnabled = toggle.checked;
-            localStorage.setItem(FAKE_PLAN_ENABLED_KEY, fakePlanEnabled ? "true" : "false");
+            localStorage.setItem(FAKE_PLAN_ENABLED_KEY, String(fakePlanEnabled));
             void syncFakePlan();
           });
         },
       },
     });
-
-    hook(
-      "会员类型",
-      (s) =>
-        s.includes('.FREE="free"') &&
-        s.includes('.PRO="pro"') &&
-        s.includes('.EDUCATION_CBP="education"'),
-      (exportsObject) => {
-        planTypes = Object.values(
-          findExport(exportsObject, "会员枚举", (v) => v?.FREE === "free" && v?.PRO === "pro")[1],
-        );
-        renderFakePlanControls();
-      },
-      { use: usesPlan, eager: true },
-    );
-
-    wrap(
-      "账号会员模块",
-      (s) => s.includes("readAccounts") && s.includes("queryClient.fetchQuery"),
-      (s) => s.includes("readAccounts") && s.includes("queryClient.fetchQuery"),
-      (fn) =>
-        async function (...args) {
-          const result = await fn.apply(this, args);
-          const plan = currentFakePlan();
-          return plan
-            ? { ...result, accounts: result.accounts.map((a) => ({ ...a, plan_type: plan })) }
-            : result;
-        },
-      { use: usesPlan },
-    );
 
     hook(
       "请求客户端模块",
@@ -3450,21 +3443,23 @@
         const rawSafeGet = Client.prototype.safeGet;
         Client.prototype.safeGet = async function (path, ...rest) {
           const res = await rawSafeGet.call(this, path, ...rest);
-          const plan =
-            typeof path === "string" && path.startsWith("/accounts/check/")
-              ? currentFakePlan()
-              : "";
-          return !plan || !res?.accounts
-            ? res
-            : {
-                ...res,
-                accounts: Object.fromEntries(
-                  Object.entries(res.accounts).map(([id, e]) => [
-                    id,
-                    { ...e, account: { ...e.account, plan_type: plan } },
-                  ]),
-                ),
-              };
+          const plan = typeof path === "string" ? currentFakePlan() : "";
+          if (!plan || !res?.accounts) return res;
+          if (path.startsWith("/accounts/check/")) {
+            return {
+              ...res,
+              accounts: Object.fromEntries(
+                Object.entries(res.accounts).map(([id, e]) => [
+                  id,
+                  e?.account ? { ...e, account: { ...e.account, plan_type: plan } } : e,
+                ]),
+              ),
+            };
+          }
+          if (path.startsWith("/wham/accounts/check") && Array.isArray(res.accounts)) {
+            return { ...res, accounts: res.accounts.map((a) => ({ ...a, plan_type: plan })) };
+          }
+          return res;
         };
       },
       { use: usesPlan },
@@ -3472,8 +3467,7 @@
 
     wrap(
       "账号会话模块",
-      (s) =>
-        s.includes("getBrowserChatGptDocumentAuth:") && s.includes("readChatGptTokenClaims:"),
+      (s) => s.includes("getBrowserChatGptDocumentAuth:") && s.includes("readChatGptTokenClaims:"),
       "getBrowserChatGptDocumentAuth",
       (fn) =>
         function (...args) {
