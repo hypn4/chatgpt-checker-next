@@ -3658,36 +3658,34 @@
         { use: usesPlan },
       );
 
-      patchSource(
-        "完整账号模块",
-        (source) =>
-          source.includes("Account check is missing membership metadata") &&
-          source.includes('"/accounts/check/{version}"'),
-        (fullAccounts) => {
-          const result = single(
-            [...fullAccounts.source.matchAll(/([\w$]+)\?\.\(([\w$]+)\),\2(?![\w$])/g)],
-            "完整账号查询结果",
+      hook(
+        "请求客户端模块",
+        (source) => source.includes("CodexRequest:") && source.includes("async safeGet("),
+        (exportsObject) => {
+          const [, Client] = findExport(
+            exportsObject,
+            "请求客户端类",
+            (value) =>
+              typeof value === "function" && typeof value.prototype?.safeGet === "function",
           );
-          replace(
-            fullAccounts,
-            result[0],
-            `${result[1]}?.(${result[2]}),${api}.fakePlanAccounts(${result[2]})`,
-          );
+          const rawSafeGet = Client.prototype.safeGet;
+          Client.prototype.safeGet = async function (path, ...rest) {
+            const result = await rawSafeGet.call(this, path, ...rest);
+            return typeof path === "string" && path.startsWith("/accounts/check/")
+              ? bridge.fakePlanAccounts(result)
+              : result;
+          };
         },
         { use: usesPlan },
       );
 
-      patchSource(
+      wrap(
         "账号会话模块",
         (source) =>
           source.includes("getBrowserChatGptDocumentAuth:") &&
           source.includes("readChatGptTokenClaims:"),
-        (auth) => {
-          const getters = parseExportGetters(auth.source);
-          const fnName = getters.getBrowserChatGptDocumentAuth;
-          if (!fnName) throw new Error("账号会话接口未匹配");
-          append(auth, `${fnName}=${api}.fakeDocumentAuth(${fnName});`);
-        },
+        "getBrowserChatGptDocumentAuth",
+        bridge.fakeDocumentAuth,
         { use: usesPlan },
       );
     }
@@ -3725,7 +3723,7 @@
     refreshChatgptModuleState();
     if (!chatgptModuleInjectionStarted) return;
     try {
-      await pageWindow.__checkerNextRuntimeModelBridge?.refreshAccounts();
+      await runtimeBridge?.refreshAccounts();
     } catch (error) {
       reportChatgptOperationFailure("更新会员设置", error);
     }
