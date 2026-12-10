@@ -3474,10 +3474,7 @@
     }
 
     {
-      const useApprovalEnabled = createStoreHook(
-        CHATGPT_APPROVAL_EVENT,
-        () => chatgptApprovalEnabled,
-      );
+      const useApprovalEnabled = useSignal(approvalSignal);
       bridge.approval = (fn) =>
         function (props) {
           const enabled = useApprovalEnabled();
@@ -3542,25 +3539,24 @@
           return hidden ? null : card;
         };
 
-      patchSource(
+      wrapComponent(
         "授权组件模块",
         (source) =>
           source.includes(".codex_mcp_elicitation?.kind") &&
+          source.includes("scopedApproveAction:") &&
           source.includes("approveDisabled:") &&
           source.includes("connectionRequired"),
-        (approval) => {
-          const render = declared(
-            approval,
-            "授权组件",
+        [
+          [
             (source) =>
               source.includes("scopedApproveAction:") && source.includes("approveDisabled:"),
-          );
-          append(approval, `${render}=${api}.approval(${render});`);
-        },
+            bridge.approval,
+          ],
+        ],
         {
           page: "chat",
           use: (items) => items.approval,
-          after: [subscriptionModule, contentModule],
+          after: [reactModule, subscriptionModule, contentModule],
         },
       );
     }
@@ -4145,7 +4141,7 @@
         key: CHATGPT_APPROVAL_KEY,
         set: (value) => {
           chatgptApprovalEnabled = value;
-          pageWindow.dispatchEvent(new pageWindow.Event(CHATGPT_APPROVAL_EVENT));
+          approvalSignal.set(value);
         },
       },
       {
