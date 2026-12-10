@@ -98,7 +98,6 @@
   const shared = {
     appScope: null,
     homeScope: null,
-    assistantSlots: [],
     assistantActionsCtx: createLazyContext(),
     messageInfo: null,
     useAssistantCopy: null,
@@ -2774,7 +2773,6 @@
       pages: ["chat"],
     });
     const usesEarly = (items) => items.early;
-    const useEarlyActions = useSignal(earlyActions.signal);
 
     const earlyCopyText = (item, isImage) => {
       if (!earlyActions.get() || !item || item.completed || isImage || !native.messageText) {
@@ -2784,20 +2782,19 @@
       return text.trim() ? text : "";
     };
 
-    const renderStandaloneEarlyRow = (conversationId, messageIds, actionRowRef) => {
+    const renderStandaloneEarlyRow = (context) => {
       if (!earlyActions.get() || !native.actionRow) return null;
-      const slots = shared.assistantSlots
-        .map((slot) => slot.render(conversationId, messageIds))
-        .filter(Boolean);
-      return slots.length
-        ? native.createElement(native.actionRow, {
-            key: "checker-next-early-info",
-            actionRowRef,
-            tooltipSide: "bottom",
-            alwaysShowActions: true,
-            beforeOverflowActions: native.createElement(native.Fragment, null, ...slots),
-          })
-        : null;
+      if (!shared.messageInfo.get() && !earlyCopyText(context.assistantItem, false)) return null;
+      return shared.assistantActionsCtx.provide(
+        context,
+        el(native.actionRow, {
+          key: "checker-next-early-info",
+          actionRowRef: context.actionRowRef,
+          tooltipSide: "bottom",
+          alwaysShowActions: true,
+          sentAtMs: context.assistantItem?.sentAtMs,
+        }),
+      );
     };
 
     wrap(
@@ -2808,7 +2805,7 @@
         function (turn) {
           if (fn.call(this, turn)) return true;
           if (!earlyActions.get() || !turn || turn.suppressTurnActions === true) return false;
-          if (shared.assistantSlots.some((slot) => slot.active())) return true;
+          if (shared.messageInfo.get()) return true;
           return (turn.items ?? []).some(
             (item) =>
               (item?.type === "generated-image" && item.src != null) ||
@@ -2894,21 +2891,16 @@
         [
           isMessageActions,
           (fn) => (props) => {
-            useEarlyActions();
-            return (
-              fn(props) ??
-              renderStandaloneEarlyRow(
-                props.conversationId,
-                props.favoriteSourceMessageIds,
-                props.actionRowRef,
-              )
-            );
+            earlyActions.use();
+            shared.messageInfo.use();
+            return fn(props) ?? renderStandaloneEarlyRow(props);
           },
         ],
         [
           isTurnView,
           (fn) => (props) => {
-            useEarlyActions();
+            earlyActions.use();
+            shared.messageInfo.use();
             const result = fn(props);
             if (
               !earlyActions.get() ||
@@ -2918,7 +2910,14 @@
             ) {
               return result;
             }
-            const extra = renderStandaloneEarlyRow(props.conversationId, props.turn.messageIds);
+            const extra = renderStandaloneEarlyRow({
+              conversationId: props.conversationId,
+              favoriteSourceMessageIds: props.turn.messageIds,
+              actionRowRef: props.actionRowRef,
+              assistantItem: props.turn.items?.findLast(
+                (item) => item.type === "assistant-message",
+              ),
+            });
             return extra
               ? native.cloneElement(result, {
                   children: [...[result.props.children].flat(), extra],
