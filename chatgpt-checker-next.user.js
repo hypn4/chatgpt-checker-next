@@ -2118,12 +2118,7 @@
       const usesRawCopy = (items) => items.raw;
       const dotControllers = new Map();
       let dotMessageContext;
-      const subscribeCopy = (listener) => {
-        pageWindow.addEventListener(CHATGPT_COPY_EVENT, listener);
-        return () => pageWindow.removeEventListener(CHATGPT_COPY_EVENT, listener);
-      };
-      const getCopyEnabled = () => chatgptCopyButtonEnabled;
-      const useCopyEnabled = createStoreHook(CHATGPT_COPY_EVENT, getCopyEnabled);
+      const useCopyEnabled = useSignal(copySignal);
 
       const formatLink = (reference) => {
         const url = native.referenceUrl(reference);
@@ -2304,16 +2299,37 @@
               timer.current = setTimeout(() => setState("idle"), 1000);
             },
           },
-          native.createElement(native.icon, {
-            icon: {
-              assets: {
-                16: native[`${icon}16`],
-                20: native[`${icon}20`],
-              },
+          native.createElement(
+            "svg",
+            {
+              width: message ? 16 : 20,
+              height: message ? 16 : 20,
+              viewBox: "0 0 24 24",
+              fill: "none",
+              stroke: "currentColor",
+              strokeWidth: 1.8,
+              strokeLinecap: "round",
+              strokeLinejoin: "round",
+              "aria-hidden": true,
             },
-            size: message ? "secondary" : "leading",
-            "aria-hidden": true,
-          }),
+            icon === "copied"
+              ? native.createElement("path", { d: "M20 6 9 17l-5-5" })
+              : icon === "copyError"
+                ? native.createElement(
+                    native.Fragment,
+                    null,
+                    native.createElement("circle", { cx: 12, cy: 12, r: 9 }),
+                    native.createElement("path", { d: "M12 8v5M12 16h.01" }),
+                  )
+                : native.createElement(
+                    native.Fragment,
+                    null,
+                    native.createElement("rect", { x: 9, y: 9, width: 11, height: 11, rx: 2 }),
+                    native.createElement("path", {
+                      d: "M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1",
+                    }),
+                  ),
+          ),
         );
       }
 
@@ -2388,11 +2404,7 @@
         }
         return conversation.turns ?? native.turns(scope.get, conversation.id);
       };
-      bridge.useMessageCopy = (props) => {
-        const ref = native.useRef(null);
-        ref.current = props.getMessageCopy;
-        return ref;
-      };
+
       bridge.copyMessage = ({ item, assistantItem, conversationId, favoriteSourceMessageIds }) => {
         if (
           (!item && !assistantItem) ||
@@ -2493,11 +2505,11 @@
         }
         return "";
       };
-      bridge.dotHeader = (fn, Menu) =>
+      bridge.dotHeader = (fn) =>
         function (props) {
           const getController = () => dotControllers.get(props.roomId);
           const controller = native.useSyncExternalStore(
-            subscribeCopy,
+            copySignal.subscribe,
             getController,
             getController,
           );
@@ -2513,7 +2525,7 @@
             if (child?.props?.actionId !== "orbit-messaging-actions") return child;
             const group = child.props.children;
             const actions = group.props.children.flatMap((action) => {
-              if (action?.type !== Menu) return [action];
+              if (!action?.props || !("shareableDot" in action.props)) return [action];
               inserted = true;
               return [action, copy];
             });
@@ -2583,29 +2595,7 @@
         (source) => !source.includes(".to"),
         { use: usesCopy },
       );
-      bind(
-        "icon",
-        "图标组件模块",
-        (source) => source.includes("icon16:") && source.includes(".CompactSource"),
-        (source) => source.includes('"assets"in'),
-        { use: usesCopy },
-      );
-      for (const [name, asset] of [
-        ["copy16", "square-on-square-light-16"],
-        ["copy20", "square-on-square-light-20"],
-        ["copied16", "checkmark-lg-light-16"],
-        ["copied20", "checkmark-lg-light-20"],
-        ["copyError16", "circle-exclamation-mark-light-16"],
-        ["copyError20", "circle-exclamationmark-light-20"],
-      ]) {
-        bind(
-          name,
-          asset,
-          (source) => source.includes(`={kind:"sprite",name:"${asset}"`),
-          (value) => value?.kind === "sprite" && value.name === asset,
-          { raw: true, use: usesCopy },
-        );
-      }
+
       bind(
         "shell",
         "页面布局模块",
@@ -2627,55 +2617,30 @@
                 dotControllers.delete(controller.roomId);
               }
             });
-            queueMicrotask(() => pageWindow.dispatchEvent(new pageWindow.Event(CHATGPT_COPY_EVENT)));
+            queueMicrotask(() => copySignal.notify());
           }),
         { page: "dot", use: usesCopy },
       );
 
-      patchSource(
+      wrapComponent(
         "Dots 消息组件模块",
         (source) =>
           source.includes("message-inline-actions--orbit") &&
           source.includes("className:`message-row ${"),
-        (messages) => {
-          const renderMessage = declared(messages, "Dots 消息行", (source) =>
-            source.includes("className:`message-row ${"),
-          );
-          const actions = declared(messages, "Dots 消息操作栏", (source) =>
-            source.includes("`message-inline-actions${"),
-          );
-          append(
-            messages,
-            `${renderMessage}=${api}.dotMessage(${renderMessage});${actions}=${api}.dotActions(${actions});`,
-          );
-        },
-        { page: "dot", use: usesCopy },
+        [
+          [(source) => source.includes("className:`message-row ${"), bridge.dotMessage],
+          [(source) => source.includes("`message-inline-actions${"), bridge.dotActions],
+        ],
+        { page: "dot", use: usesCopy, after: [reactModule] },
       );
 
-      patchSource(
+      wrapComponent(
         "Dot 顶栏模块",
-        (source) => source.includes('actionId:"orbit-messaging-actions"'),
-        (header) => {
-          const render = declared(header, "Dot 顶栏", (source) =>
-            source.includes('actionId:"orbit-messaging-actions"'),
-          );
-          const menu = single(
-            [
-              ...new Set(
-                [...header.source.matchAll(/\(0,[\w$]+\.(?:jsx|jsxs)\)\(([\w$]+),\{([^{}]*)/g)]
-                  .filter((match) =>
-                    ["conversationId:", "roomId:", "shareableDot:"].every((property) =>
-                      match[2].includes(property),
-                    ),
-                  )
-                  .map((match) => match[1]),
-              ),
-            ],
-            "Dot 更多操作",
-          );
-          append(header, `${render}=${api}.dotHeader(${render},${menu});`);
-        },
-        { page: "dot", use: usesCopy },
+        (source) =>
+          source.includes('actionId:"orbit-messaging-actions"') &&
+          source.includes("shareableDot:"),
+        [[(source) => source.includes('actionId:"orbit-messaging-actions"'), bridge.dotHeader]],
+        { page: "dot", use: usesCopy, after: [reactModule] },
       );
 
       let msgDataSource;
@@ -2802,89 +2767,102 @@
         { use: usesFormattedCopy, provides: ["markdownLink", "markdown"] },
       );
 
-      for (const [use, label, find, field] of [
-        [usesRawCopy, "用户消息复制入口", findUserMessage, "copyContentRef:"],
-        [usesCopyOptions, "助手消息复制入口", findMessageActions, "copyText:"],
-      ]) {
-        patchSource(
-          label,
-          messageModule,
-          (messages) => {
-            const name = find(messages);
-            const source = declarations(messages)[name].toString();
-            const [, props] = source.match(/^function [\w$]+\(([\w$]+)\)/);
-            const component = { source };
-            replace(component, "{", `{const checkerCopy=()=>${api}.copyMessage(${props});`);
-            replace(component, field, `getMessageCopy:checkerCopy,${field}`);
-            replace(messages, source, component.source);
-          },
-          { page: "chat", use },
-        );
-      }
+      let userCopyContext;
+      let pendingUserCopy = null;
 
-      const patchCopyButton = (label, role, writeCall, getFields) => {
-        const surface = `surface:"${role}_message"`;
-        const matches = (source) => source.includes(surface) && writeCall.test(source);
-        patchSource(
-          label,
-          matches,
-          (button) => {
-            const fn = declared(button, label, matches);
-            const source = declarations(button)[fn].toString();
-            const write = single([...source.matchAll(new RegExp(writeCall, "g"))], "写入消息内容");
-            const start = source.lastIndexOf(surface, write.index);
-            if (start < 0) throw new Error("复制操作未匹配");
-            const body = source.indexOf(";", start) + 1;
-            if (!body || body > write.index) throw new Error("复制操作未匹配");
-            let click = source.slice(body, write.index);
-            if (role === "user") {
-              const [, payload] = write;
-              click = `const ${payload}=checkerCopy.current?.()??(()=>{${click};return ${payload}})()`;
-            } else {
-              for (const [name, value] of getFields(write)) {
-                const [assignment] = single(
-                  [
-                    ...click.matchAll(
-                      new RegExp(
-                        `(?:(?:^|;)(?:let|const|var) |,)${RegExp.escape(name)}=(?!=)`,
-                        "g",
-                      ),
-                    ),
-                  ],
-                  label,
+      wrapComponent(
+        "用户消息复制入口",
+        (source) => messageModule(source) && isUserMessageComponent(source),
+        [
+          [
+            isUserMessageComponent,
+            (fn) =>
+              function (props) {
+                userCopyContext ??= native.createContext(null);
+                return native.createElement(
+                  userCopyContext.Provider,
+                  { value: { item: props.item, conversationId: props.conversationId } },
+                  native.createElement(fn, props),
                 );
-                click = click.replace(assignment, () => `${assignment}checkerText!=null?${value}:`);
-              }
-              click = `const checkerText=checkerCopy.current?.();${click}`;
-            }
-            const [, props] = source.match(/^function [\w$]+\(([\w$]+)\)/);
-            replace(
-              button,
-              source,
-              source
-                .slice(0, body)
-                .replace("{", () => `{const checkerCopy=${api}.useMessageCopy(${props});`) +
-                click +
-                source.slice(write.index),
-            );
-          },
-          { page: "chat", use: role === "user" ? usesRawCopy : usesCopyOptions },
-        );
-      };
-      patchCopyButton(
-        "用户消息复制按钮",
-        "user",
-        /;\(0,[\w$]+\.[\w$]+\)\(([\w$]+),[\w$]+\)\.then\(/,
+              },
+          ],
+        ],
+        { page: "chat", use: usesRawCopy, after: [reactModule] },
       );
-      patchCopyButton(
-        "助手消息复制按钮",
-        "assistant",
-        /\(0,[\w$]+\.[\w$]+\)\([^,;{}]*\{((?:"text\/(?:plain|html)":[\w$]+,?){2})\},[\w$]+\)\.then\(/,
-        ([, formats]) =>
-          [...formats.matchAll(/"text\/(plain|html)":([\w$]+)/g)].map(([, format, name]) => [
-            name,
-            format === "plain" ? "checkerText" : "null",
-          ]),
+
+      const isUserCopyButton = (source) =>
+        source.includes('surface:"user_message"') &&
+        /\(0,[\w$]+\.[\w$]+\)\([\w$]+,[\w$]+\)\.then\(/.test(source);
+      wrapComponent(
+        "用户消息复制按钮",
+        isUserCopyButton,
+        [
+          [
+            isUserCopyButton,
+            (fn) =>
+              function (props) {
+                userCopyContext ??= native.createContext(null);
+                const context = native.useContext(userCopyContext);
+                return native.createElement(
+                  "span",
+                  {
+                    className: "contents",
+                    onClickCapture: () => {
+                      if (!chatgptCopyRawEnabled || !context?.item) return;
+                      pendingUserCopy = () =>
+                        bridge.getMessageText(context.item, context.conversationId);
+                      queueMicrotask(() => {
+                        pendingUserCopy = null;
+                      });
+                    },
+                  },
+                  native.createElement(fn, props),
+                );
+              },
+          ],
+        ],
+        { page: "chat", use: usesRawCopy, after: [reactModule] },
+      );
+
+      wrap(
+        "剪贴板模块",
+        (source) => source.includes('"copy-to-clipboard-error"') && source.includes("ClipboardItem"),
+        (source) => source.includes('"text/plain"') && source.includes("ClipboardItem"),
+        (fn) =>
+          function (payload, ...rest) {
+            if (typeof payload === "string" && pendingUserCopy) {
+              const resolveRaw = pendingUserCopy;
+              pendingUserCopy = null;
+              try {
+                const raw = resolveRaw();
+                if (raw != null) payload = raw;
+              } catch (error) {
+                reportChatgptOperationFailure("复制消息", error);
+              }
+            }
+            return fn.call(this, payload, ...rest);
+          },
+        { page: "chat", use: usesRawCopy },
+      );
+
+      wrapComponent(
+        "助手消息复制入口",
+        (source) => messageModule(source) && isMessageActionsComponent(source),
+        [
+          [
+            isMessageActionsComponent,
+            (fn) =>
+              function (props) {
+                shared.assistantActionsContext ??= native.createContext(null);
+                return native.createElement(
+                  shared.assistantActionsContext.Provider,
+                  { value: props },
+                  native.createElement(fn, props),
+                );
+              },
+          ],
+        ],
+        { page: "chat", use: (items) => items.early || items.raw || items.details, after: [reactModule] },
       );
     }
 
@@ -4010,10 +3988,7 @@
     };
     for (const { turn } of turns ?? []) {
       for (const item of turn.items) {
-        const messageText = pageWindow.__checkerNextRuntimeModelBridge.getMessageText(
-          item,
-          conversationId,
-        );
+        const messageText = runtimeBridge.getMessageText(item, conversationId);
         if (!messageText) continue;
         const messageRole = item.type === "user-message" ? "用户" : "助手";
         if (role !== messageRole) flush();
@@ -4131,7 +4106,7 @@
         key: CHATGPT_COPY_BUTTON_ENABLED_KEY,
         set: (value) => {
           chatgptCopyButtonEnabled = value;
-          pageWindow.dispatchEvent(new pageWindow.Event(CHATGPT_COPY_EVENT));
+          copySignal.set(value);
         },
       },
       {
