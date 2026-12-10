@@ -1118,38 +1118,14 @@
           : result;
       };
 
-    const pageModule = patchSource(
+    const isConversationPageView = (source) =>
+      /\{[^{}]*\bisInlinePreview:[^{}]*\}=[\w$]+/.test(source) &&
+      source.includes("serverConversationId:");
+    wrapComponent(
       "会话页面模块",
-      (source) => source.includes("ChatGptConversationPage:"),
-      (page) => {
-        const viewName = declared(page, "会话页面", (source) =>
-          /\{[^{}]*\bisInlinePreview:[^{}]*\}=[\w$]+/.test(source),
-        );
-        const viewSource = declarations(page)[viewName].toString();
-        const serverIds = new Set(
-          [...viewSource.matchAll(/serverConversationId:([\w$]+)/g)].map((match) => match[1]),
-        );
-        const selector = single(
-          [
-            ...new Set(
-              [...serverIds].flatMap((serverId) =>
-                [
-                  ...viewSource.matchAll(
-                    new RegExp(
-                      `(?<![\\w$.])${RegExp.escape(serverId)}=\\(0,[\\w$]+\\.[\\w$]+\\)\\(([\\w$]+\\.[\\w$]+),[\\w$]+\\)`,
-                      "g",
-                    ),
-                  ),
-                ].map((match) => match[1]),
-              ),
-            ),
-          ],
-          "会话 ID 状态",
-        );
-        bindModuleRef("serverId", imported(page.source, selector, "会话 ID 状态导入"));
-        append(page, `${viewName}=${api}.chatView(${viewName});`);
-      },
-      { page: "chat" },
+      (source) => source.includes("ChatGptConversationPage:") && isConversationPageView(source),
+      [[isConversationPageView, bridge.chatView]],
+      { page: "chat", after: [reactModule] },
     );
 
     let contentSource;
@@ -1783,77 +1759,87 @@
 
     {
       const usesLinks = (items) => items.links;
-      const useNewTab = createStoreHook(CHATGPT_NEW_TAB_EVENT, () => chatgptNewTabEnabled);
+      const useNewTab = useSignal(newTabSignal);
+      const destinationHrefs = new Map();
+      let branchHrefContext;
+      const BUILTIN_DESTINATION_PATHS = {
+        "builtin:projects": "/projects",
+        "builtin:gpts": "/gpts",
+        "builtin:library": "/library",
+        "builtin:sites": "/sites",
+        "builtin:classroom": "/classes",
+        "builtin:images": "/images",
+        "builtin:maps": "/maps",
+        "builtin:shopping": "/shopping",
+        "builtin:learning": "/learning",
+        "builtin:agents": "/agents",
+        "builtin:cme": "/cme",
+        "builtin:codex": "/codex",
+        "builtin:universe": "/codex/cloud/universe",
+      };
+
+      const resolveDestinationHref = (item) => {
+        if (!item || typeof item !== "object") return;
+        const direct = item.browserHref ?? item.href;
+        if (typeof direct === "string" && direct) return direct;
+        if (item.id === "builtin:skills") {
+          return item.analyticsDestination === "plugins" ? "/plugins" : "/skills";
+        }
+        if (item.peekProductMode === "codex") return "/codex";
+        if (item.id && Object.hasOwn(BUILTIN_DESTINATION_PATHS, item.id)) {
+          return BUILTIN_DESTINATION_PATHS[item.id];
+        }
+        const routes = native.sidebarRoutes;
+        if (routes && item.id) {
+          return Object.values(routes).find((route) => route.destinationId === item.id)?.path;
+        }
+      };
       const sidebarHref = (props) => {
         if (props["data-checker-next-href"]) return props["data-checker-next-href"];
-        if (props.animatedIcon === "sidebar-new-chat") return "/";
-        if (props.animatedIcon === "sidebar-projects") return "/projects";
+        const animation = props.animatedIcon ?? props.children?.props?.animation;
+        if (animation === "sidebar-new-chat") return "/";
+        if (animation === "sidebar-projects") return "/projects";
+        const projectId =
+          props["data-sidebar-project-mode"] === "chatgpt"
+            ? props["data-app-action-sidebar-project-id"]
+            : undefined;
+        if (projectId) return native.projectHref?.(projectId);
         const destination = props.destinationId ?? props["data-sidebar-destination"];
         if (!destination) return;
         const prefix = "builtin:orbit:";
         if (destination.startsWith(prefix)) {
           return native.dotHref?.(destination.slice(prefix.length));
         }
+        const known =
+          destinationHrefs.get(destination) ??
+          BUILTIN_DESTINATION_PATHS[destination] ??
+          (destination === "builtin:skills" ? "/skills" : undefined);
+        if (known) return known;
         const routes = native.sidebarRoutes;
         if (routes) {
           return Object.values(routes).find((route) => route.destinationId === destination)?.path;
         }
       };
+      const isModifiedClick = (event) =>
+        event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey;
       const sidebarClick = (onClick) => (event) => {
-        if (
-          event.defaultPrevented ||
-          event.button !== 0 ||
-          event.metaKey ||
-          event.ctrlKey ||
-          event.shiftKey ||
-          event.altKey
-        ) {
-          return;
-        }
+        if (event.defaultPrevented || isModifiedClick(event)) return;
         try {
           onClick(event);
         } finally {
           event.preventDefault();
         }
       };
-
-      bridge.projectHref = (id) => native.projectHref?.(id);
-      bridge.branchMenu = (fn, branch) => {
-        function Branch({ href, ...props }) {
-          const result = branch(props);
-          const link = (item) =>
-            item?.props?.children?.props?.id?.endsWith(".branchInNewChat")
-              ? native.cloneElement(item, {
-                  href,
-                  onClick: sidebarClick(item.props.onSelect),
-                  onSelect: (event) => event.preventDefault(),
-                })
-              : item;
-          return Array.isArray(result.props.children)
-            ? native.cloneElement(result, {
-                children: result.props.children.map(link),
-              })
-            : link(result);
-        }
-        return function (props) {
+      bridge.branchMenu = (fn) =>
+        function (props) {
           const enabled = useNewTab();
           const id = native.useValue(native.serverId, props.conversationId);
           const result = fn(props);
           if (!enabled || !result || !props.messageId || !id) return result;
+          branchHrefContext ??= native.createContext(null);
           const href = `/branch/${encodeURIComponent(id)}/${encodeURIComponent(props.messageId)}`;
-          return native.cloneElement(result, {
-            children: result.props.children.map((item) =>
-              item?.type === branch
-                ? native.createElement(Branch, {
-                    ...item.props,
-                    href,
-                    key: item.key,
-                  })
-                : item,
-            ),
-          });
+          return native.createElement(branchHrefContext.Provider, { value: href }, result);
         };
-      };
 
       const navItem = (source) =>
         source.includes("excludeFromNavigation:") &&
@@ -1931,7 +1917,7 @@
           function (props) {
             const enabled = useNewTab();
             const button = fn(props);
-            const href = enabled && !button.props.disabled && sidebarHref(props);
+            const href = enabled && !button.props.disabled && sidebarHref(button.props);
             if (!href) return button;
             const attributes = { ...button.props };
             delete attributes.type;
@@ -1945,27 +1931,79 @@
         { use: usesLinks, after: [reactModule] },
       );
 
-      const sidebarFeatures = (source) =>
-        source.includes("availableDestinations:") &&
-        /onRestore:(?:[\w$]+|\([\w$,]*\))=>/.test(source);
-      patchSource(
-        "侧栏路由模块",
-        sidebarFeatures,
-        (routes) => {
-          const table = single(
-            [
-              ...new Set(
-                Array.from(
-                  routes.source.matchAll(/([\w$]+\.[\w$]+)\.home\.destinationId\b/g),
-                  (match) => match[1],
-                ),
-              ),
-            ],
-            "侧栏路由表",
+      hook(
+        "下拉菜单组件模块",
+        (source) =>
+          source.includes("--radix-dropdown-menu-content-available-width") &&
+          source.includes("FlyoutSubmenuItem:"),
+        (exportsObject) => {
+          let wrappedItem;
+          const originalItem = wrapExport(
+            exportsObject,
+            "下拉菜单项组件",
+            (source) =>
+              source.includes("focusableWhenDisabled:") && source.includes("keyboardShortcut:"),
+            (fn) => {
+              wrappedItem = function (props) {
+                const enabled = useNewTab();
+                branchHrefContext ??= native.createContext(null);
+                const branchHref = native.useContext(branchHrefContext);
+                const clickState = native.useRef({ pending: null, modified: false }).current;
+                const isBranch = props.children?.props?.id?.endsWith(".branchInNewChat");
+                const href =
+                  enabled &&
+                  props.href == null &&
+                  !props.asChild &&
+                  !props.disabled &&
+                  (sidebarHref(props) || (isBranch ? branchHref : undefined));
+                if (!href) return native.createElement(fn, props);
+                return native.createElement(fn, {
+                  ...props,
+                  href,
+                  onClick(event) {
+                    props.onClick?.(event);
+                    if (event.defaultPrevented) {
+                      clickState.pending = null;
+                      clickState.modified = false;
+                    } else if (isModifiedClick(event)) {
+                      clickState.pending = null;
+                      clickState.modified = true;
+                    } else {
+                      clickState.pending = event;
+                      clickState.modified = false;
+                    }
+                  },
+                  onSelect(event) {
+                    if (clickState.pending) {
+                      clickState.pending.preventDefault();
+                      clickState.pending = null;
+                    }
+                    if (clickState.modified) {
+                      clickState.modified = false;
+                      return;
+                    }
+                    props.onSelect?.(event);
+                  },
+                });
+              };
+              return wrappedItem;
+            },
           );
-          bindModuleRef("sidebarRoutes", imported(routes.source, table, "侧栏路由表导入"));
+          for (const [, value] of readExports(exportsObject)) {
+            if (value?.Item === originalItem) value.Item = wrappedItem;
+          }
         },
-        { use: usesLinks },
+        { use: usesLinks, after: [reactModule] },
+      );
+
+      bind(
+        "sidebarRoutes",
+        "侧栏路由模块",
+        (source) =>
+          source.includes('destinationId:"builtin:home"') &&
+          source.includes('destinationId:"builtin:automations"'),
+        (value) => value?.home?.destinationId === "builtin:home",
+        { raw: true, use: usesLinks },
       );
 
       for (const [name, label, predicate, resolve] of [
@@ -1985,138 +2023,95 @@
         bind(name, label, predicate, resolve, { use: usesLinks });
       }
 
-      for (const [label, marker, destination] of [
-        ["侧栏导航入口模块", 'animatedIcon:"sidebar-new-chat"', /destinationId:([\w$]+)\.id\b/g],
-        [
-          "侧栏图标入口模块",
-          "data-slate-sidebar-peek-area",
-          /"data-sidebar-destination":([\w$]+)\.id\b/g,
-        ],
-      ]) {
-        patchSource(
-          label,
-          (source) => source.includes(marker) && source.search(destination) !== -1,
-          (navigation) => {
-            navigation.source = navigation.source.replaceAll(
-              destination,
-              '"data-checker-next-href":$1.browserHref??$1.href,$&',
-            );
-          },
-          { use: usesLinks },
-        );
-      }
-
-      patchSource(
-        "新建聊天导航按钮模块",
-        (source) => /\{[^{}]*\bnewChatMessage:[^{}]*\}=[\w$]+/.test(source),
-        (button) => {
-          const [, start] = single(
-            [...button.source.matchAll(/onStartChat:([\w$]+)/g)],
-            "新建聊天操作",
-          );
-          replace(button, `onClick:${start}`, `"data-checker-next-href":"/",onClick:${start}`);
-        },
-        { use: usesLinks },
-      );
-
-      const projectRow = /projectId:([\w$]+),actions:[\w$]+/g;
-      patchSource(
-        "项目侧栏链接模块",
+      wrap(
+        "侧栏分组模块",
         (source) =>
-          source.includes("onOpenProject:") &&
-          source.includes("excludePinnedConversations:") &&
-          /projectId:[\w$]+,actions:[\w$]+/.test(source),
-        (project) => {
-          const row = single([...project.source.matchAll(projectRow)], "项目侧栏行");
-          replace(
-            project,
-            row[0],
-            `"data-checker-next-href":${api}.projectHref(${row[1]}),${row[0]}`,
-          );
-        },
+          source.includes("standalonePrimaryDestinations:") &&
+          source.includes("exploreDestinations:") &&
+          !source.includes("topLevelDestinationIds:"),
+        (source) => source.includes("standalonePrimaryDestinations:"),
+        (fn) =>
+          function (items, ...rest) {
+            if (Array.isArray(items)) {
+              for (const item of items) {
+                const href = resolveDestinationHref(item);
+                if (href && item?.id) destinationHrefs.set(item.id, href);
+              }
+            }
+            return fn.call(this, items, ...rest);
+          },
         { use: usesLinks },
       );
 
-      patchSource(
-        "侧栏功能入口模块",
-        sidebarFeatures,
-        (features) => {
-          features.source = features.source.replaceAll(
-            /onSelect:(?:\([\w$,]*\)|[\w$]+)=>\{(?:(?:[\w$]+|\(0,[\w$]+\.[\w$]+\))\([^()]*\),)?[\w$]+\(("\/[^"\\]*"|[\w$]+\.[\w$]+|`(?:[^`\\$]|\$\{[\w$]+\.[\w$]+\})+`)(?=[,)])/g,
-            "href:$1,$&",
-          );
-        },
-        { use: usesLinks },
-      );
-
-      patchSource(
+      wrapComponent(
         "分支菜单模块",
         (source) =>
           source.includes('id:"chatgptConversations.messageActions.more"') &&
           source.includes('id:"chatgptConversations.messageActions.branchInNewChat"'),
-        (messages) => {
-          const menu = declared(messages, "消息菜单", (source) =>
-            source.includes('id:"chatgptConversations.messageActions.more"'),
-          );
-          const branch = declared(messages, "分支菜单", (source) =>
-            source.includes('id:"chatgptConversations.messageActions.branchInNewChat"'),
-          );
-          append(messages, `${menu}=${api}.branchMenu(${menu},${branch});`);
-        },
-        { page: "chat", use: usesLinks, after: [subscriptionModule, pageModule] },
+        [[(source) => source.includes('id:"chatgptConversations.messageActions.more"'), bridge.branchMenu]],
+        { page: "chat", use: usesLinks, after: [reactModule, subscriptionModule] },
       );
     }
-
-    const copyModule = patchSource(
+    const copyModule = bind(
+      "messageText",
       "消息复制模块",
       (source) =>
         source.includes('.getAttribute("data-chatgpt-copy-reference")') &&
         source.includes("mdastExtensions:"),
-      (messages) => {
-        const walk = declared(
-          messages,
-          "原生消息引用遍历",
-          (source) => source.includes("mdastExtensions:") && source.includes(".contentReferences"),
-        );
-        const scanner = declarations(messages)[walk].toString();
-        const [, parse, options] = single(
-          [
-            ...scanner.matchAll(
-              /\(0,([\w$]+\.[\w$]+)\)\([\w$]+\.content,(\{[^;]*?\})\)\.children\b/g,
-            ),
-          ].filter(([, , parseOptions]) => parseOptions.includes("mdastExtensions:")),
-          "原生 Markdown 解析器",
-        );
-        const [, , resolve] = single(
-          [...scanner.matchAll(/([\w$]+)=\(0,([\w$]+\.[\w$]+)\)\(/g)].filter(([, result]) =>
-            ["index", "reference"].every((field) =>
-              new RegExp(`(?<![\\w$])${RegExp.escape(result)}\\.${field}\\b`).test(scanner),
-            ),
-          ),
-          "原生引用解析接口",
-        );
-        append(
-          messages,
-          `${api}.register({parseMarkdown:content=>(0,${parse})(content,${options}),resolveReference:${resolve}});`,
-        );
-      },
+      (source) => source.includes('.getAttribute("data-chatgpt-copy-reference")'),
       {
         page: "chat",
         use: (items, page) => items.early || usesFormattedCopy(items, page),
-        onExports(exportsObject) {
-          const [, copyText] = findExport(
-            exportsObject,
-            "原生消息复制接口",
-            matchFunction((source) =>
-              source.includes('.getAttribute("data-chatgpt-copy-reference")'),
-            ),
-          );
-          native.messageText = copyText;
-        },
-        provides: ["messageText", "parseMarkdown", "resolveReference"],
       },
     );
 
+    bind(
+      "resolveReference",
+      "引用解析模块",
+      (source) => source.includes("firstPhoto:1/0") && source.includes("markers:new Map"),
+      (source) => source.includes("reference:") && source.includes("index:"),
+      { page: "chat", use: usesFormattedCopy },
+    );
+
+    {
+      let parserSource;
+      hook(
+        "Markdown 解析配置模块",
+        (source) => {
+          const matched =
+            source.includes('":codex-resource"') && source.includes("mdastExtensions:");
+          if (matched) parserSource = source;
+          return matched;
+        },
+        () => {
+          const [, fromMdRef, gfmRef, dirRef, gfmMdRef, dirMdRef] = single(
+            [
+              ...parserSource.matchAll(
+                /\(0,([\w$]+\.[\w$]+)\)\([\w$]+,\{extensions:\[\(0,([\w$]+\.[\w$]+)\)\(\{singleTilde:!1\}\),\(0,([\w$]+\.[\w$]+)\)\(\)\],mdastExtensions:\[\(0,([\w$]+\.[\w$]+)\)\(\),\(0,([\w$]+\.[\w$]+)\)\(\)\]\}\)/g,
+              ),
+            ],
+            "Markdown 解析依赖",
+          );
+          const load = (ref) => {
+            const [modId, key] = imported(parserSource, ref, "Markdown 解析导入");
+            return () => require(modId)[key];
+          };
+          const [fromMd, gfm, dir, gfmMd, dirMd] = [
+            load(fromMdRef),
+            load(gfmRef),
+            load(dirRef),
+            load(gfmMdRef),
+            load(dirMdRef),
+          ];
+          native.parseMarkdown = (content) =>
+            fromMd()(content, {
+              extensions: [gfm()({ singleTilde: false }), dir()()],
+              mdastExtensions: [gfmMd()(), dirMd()()],
+            });
+        },
+        { page: "chat", use: usesFormattedCopy, provides: ["parseMarkdown"] },
+      );
+    }
     {
       const usesCopy = (items) => items.copy;
       const usesCopyOptions = (items) => items.raw || items.details;
@@ -4212,7 +4207,7 @@
         key: CHATGPT_NEW_TAB_KEY,
         set: (value) => {
           chatgptNewTabEnabled = value;
-          pageWindow.dispatchEvent(new pageWindow.Event(CHATGPT_NEW_TAB_EVENT));
+          newTabSignal.set(value);
         },
       },
       {
