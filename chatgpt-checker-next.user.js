@@ -3311,66 +3311,27 @@
 
     {
       const usesEarly = (items) => items.early;
-      const useEarlyActions = createStoreHook(
-        CHATGPT_EARLY_ACTIONS_EVENT,
-        () => chatgptEarlyActionsEnabled,
-      );
+      const useEarlyActions = useSignal(earlyActionsSignal);
+      const earlyCopyText = (item, isImage) => {
+        if (!chatgptEarlyActionsEnabled || !item || item.completed || isImage || !native.messageText) {
+          return "";
+        }
+        const text = native.messageText(item);
+        return text.trim() ? text : "";
+      };
       const renderStandaloneEarlyRow = (conversationId, messageIds, actionRowRef) => {
         if (!chatgptEarlyActionsEnabled || !native.actionRow) return null;
-        const info = shared.renderAssistantInfo?.(conversationId, messageIds);
-        if (!info) return null;
+        const slots = shared.assistantSlots
+          .map((slot) => slot.render(conversationId, messageIds))
+          .filter(Boolean);
+        if (!slots.length) return null;
         return native.createElement(native.actionRow, {
           key: "checker-next-early-info",
           actionRowRef,
           tooltipSide: "bottom",
           alwaysShowActions: true,
-          beforeOverflowActions: info,
+          beforeOverflowActions: native.createElement(native.Fragment, null, ...slots),
         });
-      };
-
-      bridge.earlyCopyText = (item, isImage) => {
-        if (!chatgptEarlyActionsEnabled || !item || item.completed || isImage) return "";
-        const text = native.messageText(item);
-        return text.trim() ? text : "";
-      };
-      bridge.hasMessageActions = (item, images) =>
-        Boolean(
-          chatgptEarlyActionsEnabled &&
-            (item?.completed === true ||
-              images.some((image) => image.src != null) ||
-              (item && native.messageText(item).trim().length > 0)),
-        );
-      bridge.messageActions = (fn) =>
-        function (props) {
-          useEarlyActions();
-          const result = fn(props);
-          if (result != null) return result;
-          return renderStandaloneEarlyRow(
-            props.conversationId,
-            props.favoriteSourceMessageIds,
-            props.actionRowRef,
-          );
-        };
-      bridge.turnActions = (fn, getActions) => {
-        const containsActions = (node) =>
-          node?.type === getActions() ||
-          (node?.type === native.Fragment && [node.props.children].flat().some(containsActions));
-        return function (props) {
-          useEarlyActions();
-          const result = fn(props);
-          if (
-            !chatgptEarlyActionsEnabled ||
-            !result ||
-            props.turnActions !== undefined ||
-            result.props.children.some(containsActions)
-          ) {
-            return result;
-          }
-          const extra = renderStandaloneEarlyRow(props.conversationId, props.turn.messageIds);
-          return extra
-            ? native.cloneElement(result, { children: [...result.props.children, extra] })
-            : result;
-        };
       };
 
       const checksTurn = (source) =>
@@ -3380,8 +3341,18 @@
         checksTurn,
         (source) => source.includes(".suppressTurnActions"),
         (fn) =>
-          function (turn, allowEarly = false) {
-            return allowEarly ? turn?.suppressTurnActions !== true : fn.call(this, turn);
+          function (turn) {
+            if (fn.call(this, turn)) return true;
+            if (!chatgptEarlyActionsEnabled || !turn || turn.suppressTurnActions === true) {
+              return false;
+            }
+            if (shared.assistantSlots.some((slot) => slot.active())) return true;
+            return (turn.items ?? []).some(
+              (item) =>
+                (item?.type === "generated-image" && item.src != null) ||
+                (item?.type === "assistant-message" &&
+                  (item.completed === true || Boolean(native.messageText?.(item).trim()))),
+            );
           },
         { page: "chat", use: usesEarly },
       );
@@ -3396,93 +3367,104 @@
         actionRowProps,
         (fn) => {
           const wrapped = function (props) {
-            const enabled = useEarlyActions();
+            const earlyEnabled = useEarlyActions();
+            const context = shared.assistantActionsContext
+              ? native.useContext(shared.assistantActionsContext)
+              : null;
+            const earlyText =
+              earlyEnabled && !props.canCopy
+                ? earlyCopyText(context?.assistantItem, props.isImage)
+                : "";
+            const customCopy =
+              context && (chatgptCopyRawEnabled || chatgptCopyDetailsEnabled)
+                ? () =>
+                    bridge.copyMessage(context) ??
+                    (earlyText || props.copyText || props.getCopyText?.())
+                : null;
+            if (!earlyEnabled && !earlyText && !customCopy) {
+              return native.createElement(fn, props);
+            }
             return native.createElement(fn, {
               ...props,
-              alwaysShowActions: props.alwaysShowActions || enabled,
+              alwaysShowActions: props.alwaysShowActions || earlyEnabled,
+              canCopy: props.canCopy || Boolean(earlyText),
+              ...(customCopy
+                ? {
+                    copyText: undefined,
+                    getCopyHtml: undefined,
+                    getCopyText: customCopy,
+                  }
+                : earlyText
+                  ? { copyText: earlyText }
+                  : {}),
             });
           };
           native.actionRow = wrapped;
           return wrapped;
         },
-        { page: "chat", use: usesEarly, provides: ["actionRow"] },
+        {
+          page: "chat",
+          use: (items) => items.early || items.raw || items.details,
+          after: [reactModule],
+          provides: ["actionRow"],
+        },
       );
 
-      patchSource(
-        "消息操作模块",
-        messageModule,
-        (messages) => {
-          const renderActions = findMessageActions(messages);
-          const actionsSource = declarations(messages)[renderActions].toString();
-          const actions = { source: actionsSource };
-          const [, item] = single(
-            [...actions.source.matchAll(/assistantItem:([\w$]+)/g)],
-            "助手消息参数",
-          );
-          const [, canCopy] = single(
-            [...actions.source.matchAll(/\bcanCopy:([\w$]+)(?=[,}])/g)],
-            "消息复制状态",
-          );
-          const [, isImage] = single(
-            [...actions.source.matchAll(/\bisImage:([^,}]+)/g)],
-            "图片操作状态",
-          );
-          const [assignment] = single(
-            [
-              ...actions.source.matchAll(
-                new RegExp(`[^\\w$.]${RegExp.escape(canCopy)}=(?!=)`, "g"),
-              ),
-            ],
-            "复制按钮可用状态",
-          );
-          replace(actions, "{", "{let checkerCopyText;");
-          replace(
-            actions,
-            assignment,
-            `${assignment}(checkerCopyText=${api}.earlyCopyText(${item},${isImage}))?true:`,
-          );
-          replace(actions, "copyText:", "copyText:checkerCopyText?checkerCopyText:");
-          replace(messages, actionsSource, actions.source);
+      const containsActions = (node) =>
+        Boolean(
+          node?.props &&
+            "assistantItem" in node.props &&
+            "favoriteSourceMessageIds" in node.props,
+        ) ||
+        (node?.type === native.Fragment && [node.props.children].flat().some(containsActions));
 
-          const renderTurn = declared(messages, "会话轮次", (source) =>
-            source.includes(`(${renderActions},{`),
-          );
-          const turn = declarations(messages)[renderTurn].toString();
-          const [, turnValue] = single(
-            [...turn.matchAll(/favoriteSourceMessageIds:([\w$]+)\.messageIds/g)],
-            "轮次消息来源",
-          );
-          const namespace = localNamespace(
-            messages.source,
-            turnCondition.id,
-            "操作栏条件模块导入",
-          );
-          const [condition, check] = single(
-            [
-              ...turn.matchAll(
-                new RegExp(
-                  `(\\(0,${RegExp.escape(namespace)}\\.[\\w$]+\\))\\(${RegExp.escape(turnValue)}\\)`,
-                  "g",
-                ),
-              ),
-            ],
-            "轮次操作栏条件",
-          );
-          const [, assistant] = single(
-            [...turn.matchAll(/assistantItem:([^,}]+)/g)],
-            "轮次助手消息",
-          );
-          const [, images] = single([...turn.matchAll(/imageItems:([\w$]+)/g)], "轮次图片");
-          replace(
-            messages,
-            condition,
-            `${check}(${turnValue},${api}.hasMessageActions(${assistant},${images}))`,
-          );
-          append(
-            messages,
-            `${renderActions}=${api}.messageActions(${renderActions});${renderTurn}=${api}.turnActions(${renderTurn},()=>${renderActions});`,
-          );
-        },
+      wrapComponent(
+        "消息操作模块",
+        (source) =>
+          messageModule(source) &&
+          isMessageActionsComponent(source) &&
+          isTurnViewComponent(source),
+        [
+          [
+            isMessageActionsComponent,
+            (fn) =>
+              function (props) {
+                useEarlyActions();
+                const result = fn(props);
+                if (result != null) return result;
+                return renderStandaloneEarlyRow(
+                  props.conversationId,
+                  props.favoriteSourceMessageIds,
+                  props.actionRowRef,
+                );
+              },
+          ],
+          [
+            isTurnViewComponent,
+            (fn) =>
+              function (props) {
+                useEarlyActions();
+                const result = fn(props);
+                if (
+                  !chatgptEarlyActionsEnabled ||
+                  !result ||
+                  props.turnActions !== undefined ||
+                  [result.props.children].flat().some(containsActions)
+                ) {
+                  return result;
+                }
+                const extra = renderStandaloneEarlyRow(
+                  props.conversationId,
+                  props.turn.messageIds,
+                );
+                return extra
+                  ? native.cloneElement(result, {
+                      children: [...[result.props.children].flat(), extra],
+                    })
+                  : result;
+              },
+          ],
+        ],
         {
           page: "chat",
           use: usesEarly,
@@ -4185,7 +4167,7 @@
         key: CHATGPT_EARLY_ACTIONS_KEY,
         set: (value) => {
           chatgptEarlyActionsEnabled = value;
-          pageWindow.dispatchEvent(new pageWindow.Event(CHATGPT_EARLY_ACTIONS_EVENT));
+          earlyActionsSignal.set(value);
         },
       },
       {
