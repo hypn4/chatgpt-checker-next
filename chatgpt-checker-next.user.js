@@ -20,6 +20,7 @@
 (function () {
   "use strict";
 
+  const byId = (id) => document.getElementById(id);
   const MODE_CHATGPT = "chatgpt";
   const MODE_CODEX = "codex";
   const pageWindow = unsafeWindow;
@@ -28,7 +29,6 @@
     : MODE_CHATGPT;
   const isChatgptMode = currentPageMode === MODE_CHATGPT;
   const isCodexMode = currentPageMode === MODE_CODEX;
-  const CHATGPT_POW_RADIX_KEY = "checker-next-chatgpt-pow-radix";
   const CHATGPT_FAKE_PLAN_KEY = "checker-next-chatgpt-fake-plan";
   const CHATGPT_FAKE_PLAN_ENABLED_KEY = "checker-next-chatgpt-fake-plan-enabled";
   const CHATGPT_MODULE_INJECTION_ENABLED_KEY = "checker-next-chatgpt-module-injection-enabled";
@@ -71,7 +71,6 @@
   }
 
   let powDifficulty = "...";
-  let powRadix = localStorage.getItem(CHATGPT_POW_RADIX_KEY) === "16" ? 16 : 10;
   let chatgptModuleInjectionEnabled =
     isChatgptMode && localStorage.getItem(CHATGPT_MODULE_INJECTION_ENABLED_KEY) !== "false";
   let chatgptNewTabEnabled = isChatgptMode && localStorage.getItem(CHATGPT_NEW_TAB_KEY) !== "false";
@@ -106,10 +105,8 @@
   let runtimeModelController = null;
   let runtimeBridge = null;
   let chatgptSelectionPopoverStyle;
-  let userRegionValue = null;
-  let billingCurrency = null;
   let chatgptRuntimeModelState;
-  let chatgptRuntimeEnvironmentState;
+  let environmentState = null;
   let chatgptPlanTypes;
   let chatgptModuleInjectionStarted = false;
   let chatgptModuleState;
@@ -760,7 +757,7 @@
         try {
           callback(args, result);
         } catch (error) {
-          reportChatgptOperationFailure("读取原生状态", error);
+          reportOperationFailure("读取原生状态", error);
         }
         return result;
       }
@@ -793,18 +790,15 @@
             const timeZone = intl
               .formatDateToParts(Date.now(), { timeZoneName: "short" })
               .find((part) => part.type === "timeZoneName")?.value;
-            chatgptRuntimeEnvironmentState = {
-              timeZone: timeZone ?? null,
-              locale: intl.locale ?? null,
-            };
-            updateChatgptLocaleInfo();
+            environmentState = { timeZone: timeZone ?? null, locale: intl.locale ?? null };
+            renderMetrics();
           } catch (error) {
-            reportChatgptOperationFailure("读取地区与时区", error);
+            reportOperationFailure("读取地区与时区", error);
           }
         });
         watchedEnvironmentScope = scope;
       } catch (error) {
-        reportChatgptOperationFailure("订阅地区与时区", error);
+        reportOperationFailure("订阅地区与时区", error);
       }
     };
 
@@ -818,7 +812,7 @@
               return { failed: true };
             }
             componentDidCatch(error) {
-              reportChatgptOperationFailure("渲染增强组件", error);
+              reportOperationFailure("渲染增强组件", error);
             }
             render() {
               return this.state.failed ? (this.props.fallback ?? null) : this.props.children;
@@ -1627,7 +1621,7 @@
             if (active && activeControl() === active && active.conversationId === conversationId) {
               active.error = String(error);
               scheduleState();
-            } else reportChatgptOperationFailure("切换模型", error);
+            } else reportOperationFailure("切换模型", error);
           }
         },
       };
@@ -2168,7 +2162,7 @@
                 await pageWindow.navigator.clipboard.writeText(getText());
                 setState("success");
               } catch (error) {
-                reportChatgptOperationFailure(message ? "复制消息" : "复制全文", error);
+                reportOperationFailure(message ? "复制消息" : "复制全文", error);
                 setState("error");
               } finally {
                 copying.current = false;
@@ -2309,7 +2303,7 @@
           }
           return items.reverse().filter(Boolean).join("\n\n") || undefined;
         } catch (error) {
-          reportChatgptOperationFailure("复制消息", error);
+          reportOperationFailure("复制消息", error);
         }
       };
       bridge.getMessageText = (item, conversationId) => {
@@ -2714,7 +2708,7 @@
                 const raw = resolveRaw();
                 if (raw != null) payload = raw;
               } catch (error) {
-                reportChatgptOperationFailure("复制消息", error);
+                reportOperationFailure("复制消息", error);
               }
             }
             return fn.call(this, payload, ...rest);
@@ -3602,7 +3596,7 @@
     try {
       await runtimeBridge?.refreshAccounts();
     } catch (error) {
-      reportChatgptOperationFailure("更新会员设置", error);
+      reportOperationFailure("更新会员设置", error);
     }
   }
 
@@ -3725,7 +3719,7 @@
     updateChatgptInjectionStatus();
   }
 
-  function reportChatgptOperationFailure(operation, error) {
+  function reportOperationFailure(operation, error) {
     console.error(`[CheckerNext] ${operation}失败：`, error);
   }
 
@@ -3883,13 +3877,404 @@
     return sections.join("\n\n========\n\n");
   }
 
+  const POW_RADIX_KEY = "checker-next-chatgpt-pow-radix";
+  let powRadix = localStorage.getItem(POW_RADIX_KEY) === "16" ? 16 : 10;
+
+  const FEATURE_LIMITS = {
+    deep_research: ["deep-research", "深度研究", 30 * 86_400_000],
+    image_gen: ["image-gen", "图片生成", 86_400_000],
+    file_upload: ["file-upload", "文件上传", 3 * 3_600_000],
+    paste_text_to_file: ["paste-text-to-file", "粘贴文本为文件", 3 * 3_600_000],
+  };
+  const POW_LEVELS = [
+    [2, "#F44336", "#d32f2f", "#ff6b6b", "(风险)"],
+    [3, "#FFC107", "#ffa000", "#ffd700", "(中等)"],
+    [4, "#8BC34A", "#689f38", "#9acd32", "(良好)"],
+    [Infinity, "#4CAF50", "#388e3c", "#98fb98", "(优秀)"],
+  ];
+
+  const metrics = {
+    powDifficulty: "...",
+    persona: null,
+    userRegion: null,
+    billingCurrency: null,
+    memoryUsed: null,
+    memoryMax: null,
+    limits: new Map(),
+    codexWindows: [],
+    codexCredits: null,
+    codexResetCount: undefined,
+    codexResetCredits: undefined,
+  };
+
+  const formatDifficulty = (d = metrics.powDifficulty) =>
+    d === "..." || powRadix === 16 ? d : Number.parseInt(d, 16).toString();
+
+  function formatCodexDuration(totalSecs, omitZero) {
+    if (totalSecs == null) return "...";
+    const t = Math.max(0, Math.floor(totalSecs));
+    const parts = [
+      [Math.floor(t / 86_400), "天"],
+      [Math.floor((t % 86_400) / 3600), "小时"],
+      [Math.floor((t % 3600) / 60), "分钟"],
+      [t % 60, "秒"],
+    ]
+      .filter(([val], idx) => (idx === 0 ? val >= 1 : !omitZero || val > 0))
+      .map(([val, unit]) => `${val}${unit}`);
+    return parts.length ? parts.join("") : "0秒";
+  }
+
+  function parseCodexWindows(data) {
+    const windows = [];
+    const now = Date.now();
+    const formatLabel = (name, secs) => {
+      if (!Number.isFinite(secs) || secs <= 0) return name;
+      const near = (target) => Math.abs(secs - target) <= target * 0.05;
+      const period = near(18_000)
+        ? "每5小时"
+        : near(2_592_000)
+          ? "每月"
+          : near(604_800)
+            ? "每周"
+            : near(86_400)
+              ? "每天"
+              : `每${formatCodexDuration(secs, true)}`;
+      return `${name} ${period}`;
+    };
+    const pushWin = (win, name) => {
+      if (!win || typeof win !== "object") return;
+      const limitSecs = Number.isFinite(win.limit_window_seconds) ? win.limit_window_seconds : null;
+      const resetAfter = Number.isFinite(win.reset_after_seconds) ? win.reset_after_seconds : null;
+      const resetAt = Number.isFinite(win.reset_at) ? win.reset_at * 1000 : null;
+      windows.push({
+        label: formatLabel(name, limitSecs),
+        usedPercent: Number.isFinite(win.used_percent)
+          ? Math.max(0, Math.min(100, win.used_percent))
+          : null,
+        resetAfterSeconds: resetAfter,
+        resetAt,
+        limitWindowSeconds: limitSecs,
+        resetTime: resetAfter != null ? now + resetAfter * 1000 : resetAt,
+        resetElement: null,
+      });
+    };
+    const pushRate = (rate, name) => {
+      pushWin(rate?.primary_window, name);
+      pushWin(rate?.secondary_window, name);
+    };
+    pushRate(data?.rate_limit, "通用");
+    for (const win of data?.chatpass?.windows ?? []) pushWin(win, "ChatPass");
+    for (const item of data?.additional_rate_limits ?? []) {
+      const raw = item?.limit_name?.trim?.() || "附加用量";
+      const alias =
+        raw === "GPT-5.3-Codex-Spark" ? "Spark" : raw === "gpt-reserve" ? "Reserve Luna" : raw;
+      pushRate(item?.rate_limit, alias);
+    }
+    pushWin(data?.code_review_rate_limit?.primary_window, "代码审查");
+    return windows;
+  }
+
+  function updateCodexCountdown() {
+    for (const win of metrics.codexWindows) {
+      const el = win.resetElement;
+      if (!el) continue;
+      if (win.usedPercent == null) el.innerText = "...";
+      else if (win.limitWindowSeconds != null && win.limitWindowSeconds === win.resetAfterSeconds) {
+        el.innerHTML = `${formatCodexDuration(win.limitWindowSeconds, true)}${NOT_STARTED_BADGE}`;
+      } else {
+        el.innerText =
+          win.resetTime != null
+            ? formatCodexDuration((win.resetTime - Date.now()) / 1000, false)
+            : "...";
+      }
+      const title = formatAbsoluteTime(win.resetAt);
+      if (title) el.title = title;
+      else el.removeAttribute("title");
+    }
+  }
+  setInterval(updateCodexCountdown, 1000);
+
+  const displayedWindows = new WeakMap();
+
+  function renderMetrics() {
+    const setRow = (containerId, valueId, text) => {
+      const container = byId(containerId);
+      const valueEl = byId(valueId);
+      if (!container || !valueEl) return;
+      valueEl.innerText = text || "...";
+      container.style.display = "block";
+    };
+
+    const powFetched = metrics.powDifficulty !== "...";
+    const codexCreditsVisible = Number.isFinite(metrics.codexCredits) && metrics.codexCredits > 0;
+    const hasResetCredits =
+      metrics.codexResetCount != null || metrics.codexResetCredits !== undefined;
+    const codexFetched = metrics.codexWindows.length > 0 || codexCreditsVisible || hasResetCredits;
+
+    const diffEl = byId("difficulty");
+    if (diffEl) diffEl.textContent = formatDifficulty();
+    const levelEl = byId("difficulty-level");
+    const powSection = byId("pow-section");
+    if (!powFetched) {
+      setIconColors(
+        isCodexMode && codexFetched ? "#C26FFD" : "#888",
+        isCodexMode && codexFetched ? "#A855F7" : "#666",
+      );
+      if (levelEl) levelEl.innerText = "";
+      if (powSection && isCodexMode && codexFetched) powSection.style.display = "none";
+    } else {
+      const hexLen = metrics.powDifficulty.replace("0x", "").replace(/^0+/, "").length;
+      const [, primary, secondary, textColor, level] = POW_LEVELS.find(([max]) => hexLen <= max);
+      setIconColors(primary, secondary);
+      if (levelEl) levelEl.innerHTML = `<span style="color: ${textColor}">${level}</span>`;
+      if (powSection) powSection.style.display = "block";
+    }
+
+    setRow("persona-container", "persona", metrics.persona);
+    setRow(
+      "user-region-container",
+      "user-region",
+      [metrics.userRegion, metrics.billingCurrency].filter(Boolean).join(" / "),
+    );
+    setRow(
+      "locale-info-container",
+      "locale-info",
+      [environmentState?.timeZone, environmentState?.locale].filter(Boolean).join(" / "),
+    );
+
+    if (isChatgptMode) {
+      const memSection = byId("memory-section");
+      const memVal = byId("memory-usage");
+      const memReady =
+        typeof metrics.memoryUsed === "number" && typeof metrics.memoryMax === "number";
+      if (memSection && memVal) {
+        memVal.innerText = memReady ? `${metrics.memoryUsed}/${metrics.memoryMax}` : "...";
+        memSection.style.display = memReady ? "block" : "none";
+      }
+      for (const [key, [id, , periodMs]] of Object.entries(FEATURE_LIMITS)) {
+        if (!metrics.limits.has(key)) continue;
+        const { remaining, resetAfter } = metrics.limits.get(key);
+        const section = byId(`${id}-section`);
+        const usageEl = byId(`${id}-usage`);
+        const resetEl = byId(`${id}-reset-time`);
+        if (!section || !usageEl || !resetEl) continue;
+        if (typeof remaining !== "number") {
+          section.style.display = "none";
+          continue;
+        }
+        section.style.display = "block";
+        const ts = resetAfter ? new Date(resetAfter).getTime() : Number.NaN;
+        if (!Number.isNaN(ts) && Math.abs(ts - (Date.now() + periodMs)) <= 5000) {
+          usageEl.innerHTML = `${remaining}次${NOT_STARTED_BADGE}`;
+        } else usageEl.innerText = `${remaining}次`;
+        resetEl.innerText = formatAbsoluteTime(resetAfter) || "...";
+      }
+    }
+
+    const codexSection = byId("codex-section");
+    if (codexSection) codexSection.style.display = codexFetched ? "block" : "none";
+    const winContainer = byId("codex-windows-container");
+    if (winContainer && displayedWindows.get(winContainer) !== metrics.codexWindows) {
+      displayedWindows.set(winContainer, metrics.codexWindows);
+      winContainer.replaceChildren();
+      if (!metrics.codexWindows.length)
+        winContainer.innerHTML = isChatgptMode
+          ? '<a href="#settings/Usage">查看用量</a>'
+          : "额度：...";
+      for (const [idx, win] of metrics.codexWindows.entries()) {
+        const row = document.createElement("div");
+        if (idx > 0) row.style.marginTop = "8px";
+        row.innerHTML = `<div class="codex-window-head"><span>已用：<span class="codex-window-usage"></span></span><span><i class="codex-window-label"></i></span></div><div class="codex-window-track"><div class="codex-window-progress-bar"></div></div>重置时间：<span class="codex-window-reset-time">...</span>`;
+        row.querySelector(".codex-window-usage").innerText =
+          win.usedPercent == null ? "..." : `${win.usedPercent}%`;
+        row.querySelector(".codex-window-label").innerText = win.label;
+        row.querySelector(".codex-window-progress-bar").style.width = `${win.usedPercent ?? 0}%`;
+        win.resetElement = row.querySelector(".codex-window-reset-time");
+        winContainer.appendChild(row);
+      }
+    }
+    updateCodexCountdown();
+
+    const creditsBox = byId("codex-credits-container");
+    const creditsVal = byId("codex-credits-value");
+    if (creditsBox && creditsVal) {
+      creditsVal.innerText = codexCreditsVisible
+        ? Math.ceil(metrics.codexCredits).toLocaleString(
+            environmentState?.locale || document.documentElement.lang || undefined,
+          )
+        : "...";
+      creditsBox.style.display = codexCreditsVisible ? "block" : "none";
+    }
+
+    const resetBox = byId("codex-reset-credits-container");
+    const resetCount = byId("codex-reset-credits-count");
+    const resetExp = byId("codex-reset-credits-expirations");
+    const resetLink = byId("codex-reset-credits-link");
+    if (hasResetCredits && resetBox && resetCount && resetExp && resetLink) {
+      const available = metrics.codexResetCredits ?? [];
+      resetCount.innerText = `${metrics.codexResetCount ?? available.length}次`;
+      resetExp.innerText = available
+        .map((c, i) => `第${i + 1}次到期：${formatAbsoluteTime(c.expires_at) || "..."}`)
+        .join("\n");
+      resetLink.style.display = !available.length && metrics.codexResetCount > 0 ? "block" : "none";
+      resetBox.style.display = "block";
+    }
+  }
+
+  const ingestResetCredits = (rc) => {
+    if (!rc || typeof rc !== "object") return;
+    if (Number.isFinite(rc.available_count)) {
+      metrics.codexResetCount = Math.max(0, Math.floor(rc.available_count));
+    }
+    if (Array.isArray(rc.credits)) {
+      metrics.codexResetCredits = rc.credits.filter((c) => c?.status === "available");
+    }
+  };
+
+  const API_OBSERVERS = [
+    {
+      method: "POST",
+      chatgptOnly: true,
+      match: (p) =>
+        p.includes("/backend-api/sentinel/chat-requirements/prepare") ||
+        p.includes("/backend-anon/sentinel/chat-requirements/prepare"),
+      onError() {
+        metrics.powDifficulty = "...";
+        renderMetrics();
+      },
+      handle(data) {
+        if (typeof data?.persona === "string" && data.persona) metrics.persona = data.persona;
+        metrics.powDifficulty = data?.proofofwork ? data.proofofwork.difficulty : "...";
+        renderMetrics();
+      },
+    },
+    {
+      method: "GET",
+      chatgptOnly: true,
+      match: (p) => p.endsWith("/backend-api/me"),
+      handle(data) {
+        if (typeof data?.country !== "string" || !data.country.trim()) return;
+        metrics.userRegion = [data.country.trim(), data.region?.trim?.()]
+          .filter(Boolean)
+          .join(" / ");
+        renderMetrics();
+      },
+    },
+    {
+      method: "GET",
+      chatgptOnly: true,
+      match: (p) => /\/backend-api\/accounts\/check\/[^/?#]+/.test(p),
+      handle(data) {
+        const id = data?.account_ordering?.[0];
+        const currency = ((id && data?.accounts?.[id]) || data?.accounts?.default)?.entitlement
+          ?.billing_currency;
+        if (typeof currency === "string" && currency.trim()) {
+          metrics.billingCurrency = currency.trim().toUpperCase();
+          renderMetrics();
+        }
+      },
+    },
+    {
+      method: "GET",
+      chatgptOnly: true,
+      match: (p) => p.includes("/backend-api/memories"),
+      handle(data) {
+        if (typeof data?.memory_num_tokens === "number" && data?.memory_max_tokens > 0) {
+          metrics.memoryUsed = data.memory_num_tokens;
+          metrics.memoryMax = data.memory_max_tokens;
+          renderMetrics();
+        }
+      },
+    },
+    {
+      method: "POST",
+      chatgptOnly: false,
+      ignoreAbort: true,
+      match: (p) => p.includes("/backend-api/conversation/init"),
+      handle(data) {
+        for (const item of data?.limits_progress ?? []) {
+          if (FEATURE_LIMITS[item.feature_name]) {
+            metrics.limits.set(item.feature_name, {
+              remaining: item.remaining,
+              resetAfter: item.reset_after,
+            });
+          }
+        }
+        renderMetrics();
+      },
+    },
+    {
+      method: "GET",
+      chatgptOnly: false,
+      match: (p) => /\/backend-api\/wham\/usage\/?$/.test(p),
+      handle(data) {
+        metrics.codexWindows = parseCodexWindows(data);
+        const bal = data?.credits?.balance;
+        metrics.codexCredits = Number(typeof bal === "string" ? bal.trim() : bal);
+        ingestResetCredits(data?.rate_limit_reset_credits);
+        renderMetrics();
+      },
+    },
+    {
+      method: "GET",
+      chatgptOnly: false,
+      match: (p) => /\/backend-api\/wham\/rate-limit-reset-credits\/?$/.test(p),
+      handle(data) {
+        ingestResetCredits(data);
+        renderMetrics();
+      },
+    },
+  ];
+
+  if (isChatgptMode) {
+    pageWindow.addEventListener("message", (event) => {
+      const persona =
+        event.origin === pageWindow.location.origin
+          ? event.data?.result?.cachedChatReq?.persona
+          : null;
+      if (typeof persona === "string" && persona) {
+        metrics.persona = persona;
+        renderMetrics();
+      }
+    });
+  }
+
+  const observeResponse = async (resource, options, response) => {
+    if (!response.ok) return;
+    const path = new URL(resource?.url ?? resource, pageWindow.location.href).pathname;
+    const method = (options?.method ?? resource?.method ?? "GET").toUpperCase();
+    const rule = API_OBSERVERS.find(
+      (item) => item.method === method && (!item.chatgptOnly || isChatgptMode) && item.match(path),
+    );
+    if (!rule) return;
+    try {
+      rule.handle(await response.clone().json());
+    } catch (error) {
+      const signal = options?.signal ?? resource?.signal;
+      if (
+        rule.ignoreAbort &&
+        signal?.aborted &&
+        (error === signal.reason || error?.name === "AbortError")
+      )
+        return;
+      rule.onError?.();
+      throw error;
+    }
+  };
+  const originalFetch = pageWindow.fetch.bind(pageWindow);
+  pageWindow.fetch = async function (resource, options) {
+    const response = await originalFetch(resource, options);
+    observeResponse(resource, options, response).catch((error) =>
+      reportOperationFailure("读取响应信息", error),
+    );
+    return response;
+  };
+
   // 全局状态：记录弹窗是否正在显示
   let isDisplayBoxVisible = false;
   let iconPrimaryColor = "#888";
   let iconSecondaryColor = "#666";
   let panelHoverCheck = null;
-  let powFetched = false;
-  let codexFetched = false;
 
   window.addEventListener(
     "mousemove",
@@ -4201,8 +4586,8 @@
         <div class="checker-next-title"><strong>ChatGPT</strong></div>
         PoW难度：<button type="button" id="difficulty" aria-describedby="checker-next-tooltip-box" style="border: 0; padding: 0; background: none; color: inherit; font: inherit; cursor: pointer;">${formatDifficulty(powDifficulty)}</button><span id="difficulty-level" style="margin-left: 3px"></span>${renderHelp("difficulty-tooltip")}<br>
         <span id="persona-container" style="display: block">用户类型：<span id="persona">...</span></span>
-        <span id="user-region-container" style="display: block">用户地区：<span id="user-region">${[userRegionValue, billingCurrency].filter(Boolean).join(" / ") || "..."}</span></span>
-        <span id="locale-info-container" style="display: block">时区语言：<span id="locale-info">${[chatgptRuntimeEnvironmentState?.timeZone, chatgptRuntimeEnvironmentState?.locale].filter(Boolean).join(" / ") || "..."}</span></span>
+        <span id="user-region-container" style="display:block">用户地区：<span id="user-region">...</span></span>
+        <span id="locale-info-container" style="display:block">时区语言：<span id="locale-info">...</span></span>
       </div>
       <div id="chatgpt-runtime-model-section" class="checker-next-section">
         <div style="margin-bottom: 4px;">
@@ -4611,17 +4996,17 @@
           refreshChatgptModuleState();
         });
       }
-      const difficultyElement = document.getElementById("difficulty");
-      difficultyElement?.addEventListener("click", () => {
+      const diffBtn = byId("difficulty");
+      diffBtn?.addEventListener("click", () => {
         powRadix = powRadix === 10 ? 16 : 10;
-        localStorage.setItem(CHATGPT_POW_RADIX_KEY, String(powRadix));
-        difficultyElement.textContent = formatDifficulty(powDifficulty);
+        localStorage.setItem(POW_RADIX_KEY, String(powRadix));
+        diffBtn.textContent = formatDifficulty();
       });
       for (const item of allToggles) bindToggle(item);
       bindChatgptRuntimeModelControls();
       bindChatgptFakePlanSelect();
     }
-    if (powFetched) updateDifficultyIndicator(powDifficulty);
+    renderMetrics();
   }
 
   // 创建元素
@@ -4643,64 +5028,6 @@
   }
   startObserverWhenReady();
 
-  function formatDifficulty(difficulty) {
-    return difficulty === "..." || powRadix === 16
-      ? difficulty
-      : Number.parseInt(difficulty, 16).toString();
-  }
-
-  // 更新difficulty指示器
-  function updateDifficultyIndicator(difficulty) {
-    powDifficulty = difficulty;
-    const difficultyElement = document.getElementById("difficulty");
-    if (difficultyElement) difficultyElement.textContent = formatDifficulty(difficulty);
-    const difficultyLevel = document.getElementById("difficulty-level");
-
-    if (difficulty === "...") {
-      setIconColors("#888", "#666");
-      if (difficultyLevel) difficultyLevel.innerText = "";
-      powFetched = false;
-      const powSection = document.getElementById("pow-section");
-      if (powSection && isCodexMode && codexFetched) powSection.style.display = "none";
-      return;
-    }
-
-    const cleanDifficulty = difficulty.replace("0x", "").replace(/^0+/, "");
-    const hexLength = cleanDifficulty.length;
-
-    let color, secondaryColor, textColor, level;
-
-    if (hexLength <= 2) {
-      color = "#F44336";
-      secondaryColor = "#d32f2f";
-      textColor = "#ff6b6b";
-      level = "(风险)";
-    } else if (hexLength === 3) {
-      color = "#FFC107";
-      secondaryColor = "#ffa000";
-      textColor = "#ffd700";
-      level = "(中等)";
-    } else if (hexLength === 4) {
-      color = "#8BC34A";
-      secondaryColor = "#689f38";
-      textColor = "#9acd32";
-      level = "(良好)";
-    } else {
-      color = "#4CAF50";
-      secondaryColor = "#388e3c";
-      textColor = "#98fb98";
-      level = "(优秀)";
-    }
-
-    setIconColors(color, secondaryColor);
-    if (difficultyLevel) {
-      difficultyLevel.innerHTML = `<span style="color: ${textColor}">${level}</span>`;
-    }
-    powFetched = true;
-    const powSection = document.getElementById("pow-section");
-    if (powSection) powSection.style.display = "block";
-  }
-
   function setIconColors(primaryColor, secondaryColor) {
     iconPrimaryColor = primaryColor;
     iconSecondaryColor = secondaryColor;
@@ -4710,228 +5037,6 @@
       <stop offset="0%" style="stop-color:${primaryColor};stop-opacity:1" />
       <stop offset="100%" style="stop-color:${secondaryColor};stop-opacity:1" />
     `;
-  }
-
-  // 更新 Codex 用量
-  let codexUsageWindows = [];
-  let codexCreditsVisible = false;
-  let codexResetAvailableCount;
-  let codexResetCredits;
-
-  function isCodexWindowDuration(limitWindowSeconds, expectedSeconds) {
-    return (
-      Number.isFinite(limitWindowSeconds) &&
-      limitWindowSeconds > 0 &&
-      Math.abs(limitWindowSeconds - expectedSeconds) <= expectedSeconds * 0.05
-    );
-  }
-
-  function formatCodexWindowLabel(name, limitWindowSeconds) {
-    let period = "";
-    if (isCodexWindowDuration(limitWindowSeconds, 5 * 60 * 60)) {
-      period = "每5小时";
-    } else if (isCodexWindowDuration(limitWindowSeconds, 30 * 24 * 60 * 60)) {
-      period = "每月";
-    } else if (isCodexWindowDuration(limitWindowSeconds, 7 * 24 * 60 * 60)) {
-      period = "每周";
-    } else if (isCodexWindowDuration(limitWindowSeconds, 24 * 60 * 60)) {
-      period = "每天";
-    } else if (Number.isFinite(limitWindowSeconds) && limitWindowSeconds > 0) {
-      period = `每${formatCodexDuration(limitWindowSeconds, true)}`;
-    }
-    return period ? `${name} ${period}` : name;
-  }
-
-  function getCodexUsageWindows(data) {
-    const windows = [];
-
-    function appendWindow(window, name) {
-      if (!window || typeof window !== "object") return;
-      const limitWindowSeconds = Number.isFinite(window.limit_window_seconds)
-        ? window.limit_window_seconds
-        : null;
-      windows.push({
-        label: formatCodexWindowLabel(name, limitWindowSeconds),
-        usedPercent: Number.isFinite(window.used_percent)
-          ? Math.max(0, Math.min(100, window.used_percent))
-          : null,
-        resetAfterSeconds: Number.isFinite(window.reset_after_seconds)
-          ? window.reset_after_seconds
-          : null,
-        resetAt: Number.isFinite(window.reset_at) ? window.reset_at * 1000 : null,
-        limitWindowSeconds,
-      });
-    }
-
-    function appendRateLimit(rateLimit, name) {
-      if (!rateLimit || typeof rateLimit !== "object") return;
-      appendWindow(rateLimit.primary_window, name);
-      appendWindow(rateLimit.secondary_window, name);
-    }
-
-    appendRateLimit(data?.rate_limit, "通用");
-    for (const window of data?.chatpass?.windows ?? []) {
-      appendWindow(window, "ChatPass");
-    }
-    if (Array.isArray(data?.additional_rate_limits)) {
-      for (const additionalRateLimit of data.additional_rate_limits) {
-        const name =
-          typeof additionalRateLimit?.limit_name === "string" &&
-          additionalRateLimit.limit_name.trim()
-            ? additionalRateLimit.limit_name.trim()
-            : "附加用量";
-        appendRateLimit(
-          additionalRateLimit?.rate_limit,
-          name === "GPT-5.3-Codex-Spark" ? "Spark" : name === "gpt-reserve" ? "Reserve Luna" : name,
-        );
-      }
-    }
-    appendWindow(data?.code_review_rate_limit?.primary_window, "代码审查");
-    return windows;
-  }
-
-  function updateCodexDisplayState() {
-    codexFetched =
-      codexUsageWindows.length > 0 ||
-      codexCreditsVisible ||
-      codexResetAvailableCount != null ||
-      (codexResetCredits?.length ?? 0) > 0;
-
-    const section = document.getElementById("codex-section");
-    if (section) {
-      section.style.display = codexFetched ? "block" : "none";
-    }
-    if (!codexFetched || !isCodexMode || powFetched) return;
-
-    setIconColors("#C26FFD", "#A855F7");
-    const powSection = document.getElementById("pow-section");
-    if (powSection) powSection.style.display = "none";
-  }
-
-  function updateCodexInfo(windows) {
-    const container = document.getElementById("codex-windows-container");
-    if (!container || windows.length === 0) return;
-
-    const now = Date.now();
-    codexUsageWindows = windows.map((window) => ({
-      ...window,
-      resetTime:
-        window.resetAfterSeconds != null ? now + window.resetAfterSeconds * 1000 : window.resetAt,
-      resetElement: null,
-    }));
-    container.replaceChildren();
-
-    for (const [index, window] of codexUsageWindows.entries()) {
-      const row = document.createElement("div");
-      if (index > 0) row.style.marginTop = "8px";
-      row.innerHTML = `
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-right:4px;">
-          <span>已用：<span class="codex-window-usage">...</span></span>
-          <span><i class="codex-window-label"></i></span>
-        </div>
-        <div style="margin-top: 4px; margin-bottom: 4px; width: 100%; height: 8px; background: #555; border-radius: 4px;">
-          <div class="codex-window-progress-bar" style="height: 100%; width: 0%; background: #C26FFD; border-radius: 4px;"></div>
-        </div>
-        重置时间：<span class="codex-window-reset-time">...</span>
-      `;
-      const usage = row.querySelector(".codex-window-usage");
-      const label = row.querySelector(".codex-window-label");
-      const bar = row.querySelector(".codex-window-progress-bar");
-      const reset = row.querySelector(".codex-window-reset-time");
-      if (!usage || !label || !bar || !reset) continue;
-
-      usage.innerText = window.usedPercent == null ? "..." : `${window.usedPercent}%`;
-      label.innerText = window.label;
-      bar.style.width = `${window.usedPercent ?? 0}%`;
-      window.resetElement = reset;
-      container.appendChild(row);
-    }
-
-    updateCodexDisplayState();
-    updateCodexCountdown();
-  }
-
-  function updateCodexCredits(credits) {
-    const container = document.getElementById("codex-credits-container");
-    const valueEl = document.getElementById("codex-credits-value");
-    if (!container || !valueEl) return;
-    const balanceRaw =
-      credits &&
-      (typeof credits.balance === "string"
-        ? credits.balance.trim()
-        : typeof credits.balance === "number"
-          ? String(credits.balance)
-          : "");
-    const balance = Number(balanceRaw);
-    if (Number.isFinite(balance) && balance > 0) {
-      valueEl.innerText = Math.ceil(balance).toLocaleString(
-        chatgptRuntimeEnvironmentState?.locale || document.documentElement.lang || undefined,
-      );
-      container.style.display = "block";
-      codexCreditsVisible = true;
-    } else {
-      valueEl.innerText = "...";
-      container.style.display = "none";
-      codexCreditsVisible = false;
-    }
-    updateCodexDisplayState();
-  }
-
-  function updateCodexResetCredits(resetCredits) {
-    if (!resetCredits || typeof resetCredits !== "object") return;
-
-    if (Number.isFinite(resetCredits.available_count)) {
-      codexResetAvailableCount = Math.max(0, Math.floor(resetCredits.available_count));
-    }
-    if (Array.isArray(resetCredits.credits)) {
-      codexResetCredits = resetCredits.credits.filter((credit) => credit?.status === "available");
-    }
-
-    const container = document.getElementById("codex-reset-credits-container");
-    const count = document.getElementById("codex-reset-credits-count");
-    const expirations = document.getElementById("codex-reset-credits-expirations");
-    const detailsLink = document.getElementById("codex-reset-credits-link");
-    if (!container || !count || !expirations || !detailsLink) return;
-
-    const availableCredits = codexResetCredits ?? [];
-    count.innerText = `${codexResetAvailableCount ?? availableCredits.length}次`;
-    expirations.innerText = availableCredits
-      .map(
-        (credit, index) =>
-          `第${index + 1}次到期：${formatAbsoluteTime(credit.expires_at) || "..."}`,
-      )
-      .join("\n");
-    detailsLink.style.display =
-      availableCredits.length === 0 && codexResetAvailableCount > 0 ? "block" : "none";
-    container.style.display = "block";
-    updateCodexDisplayState();
-  }
-
-  function isCodexTimerNotStarted(limitSecs, resetAfterSecs) {
-    return limitSecs != null && resetAfterSecs != null && limitSecs === resetAfterSecs;
-  }
-
-  function formatCodexDuration(totalSecs, omitZeroUnits) {
-    if (totalSecs == null) return "...";
-    const t = Math.max(0, Math.floor(totalSecs));
-    const d = Math.floor(t / 86400);
-    const h = Math.floor((t % 86400) / 3600);
-    const m = Math.floor((t % 3600) / 60);
-    const s = t % 60;
-
-    if (d >= 1) {
-      const parts = [`${d}天`];
-      if (!omitZeroUnits || h > 0) parts.push(`${h}小时`);
-      if (!omitZeroUnits || m > 0) parts.push(`${m}分钟`);
-      if (!omitZeroUnits || s > 0) parts.push(`${s}秒`);
-      return parts.join("");
-    } else {
-      const parts = [];
-      if (!omitZeroUnits || h > 0) parts.push(`${h}小时`);
-      if (!omitZeroUnits || m > 0) parts.push(`${m}分钟`);
-      if (!omitZeroUnits || s > 0) parts.push(`${s}秒`);
-      return parts.length ? parts.join("") : "0秒";
-    }
   }
 
   function formatAbsoluteTime(timestamp) {
@@ -4951,287 +5056,4 @@
     return `${values.year}-${Number(values.month)}-${Number(values.day)} ${values.hour}:${values.minute}:${values.second}`;
   }
 
-  function updateCodexCountdown() {
-    for (const window of codexUsageWindows) {
-      const reset = window.resetElement;
-      if (!reset) continue;
-
-      const notStarted = isCodexTimerNotStarted(
-        window.limitWindowSeconds,
-        window.resetAfterSeconds,
-      );
-      if (window.usedPercent == null) {
-        reset.innerText = "...";
-      } else if (notStarted) {
-        reset.innerHTML = `${formatCodexDuration(
-          window.limitWindowSeconds,
-          true,
-        )}${NOT_STARTED_BADGE}`;
-      } else if (window.resetTime != null) {
-        const secs = Math.max(0, Math.floor((window.resetTime - Date.now()) / 1000));
-        reset.innerText = formatCodexDuration(secs, false);
-      } else {
-        reset.innerText = "...";
-      }
-
-      const tooltipText = formatAbsoluteTime(window.resetAt);
-      if (tooltipText) {
-        reset.title = tooltipText;
-      } else {
-        reset.removeAttribute("title");
-      }
-    }
-  }
-  setInterval(updateCodexCountdown, 1000);
-
-  function isResetTimestampNear(resetAfter, expectedTimestamp) {
-    if (!resetAfter || typeof expectedTimestamp !== "number") return false;
-    const timestamp = new Date(resetAfter).getTime();
-    if (Number.isNaN(timestamp)) return false;
-    return Math.abs(timestamp - expectedTimestamp) <= 5000;
-  }
-
-  const CHATGPT_FEATURE_LIMITS = {
-    deep_research: ["deep-research", 30 * 24 * 60 * 60 * 1000],
-    file_upload: ["file-upload", 3 * 60 * 60 * 1000],
-    paste_text_to_file: ["paste-text-to-file", 3 * 60 * 60 * 1000],
-    image_gen: ["image-gen", 24 * 60 * 60 * 1000],
-  };
-
-  function updateChatgptFeatureLimit(config, remaining, resetAfter) {
-    if (!isChatgptMode) return;
-    const [id, resetPeriod] = config;
-    const section = document.getElementById(`${id}-section`);
-    const usageEl = document.getElementById(`${id}-usage`);
-    const resetEl = document.getElementById(`${id}-reset-time`);
-    if (!section || !usageEl || !resetEl) return;
-
-    if (typeof remaining !== "number") {
-      section.style.display = "none";
-      return;
-    }
-
-    section.style.display = "block";
-    if (isResetTimestampNear(resetAfter, Date.now() + resetPeriod)) {
-      usageEl.innerHTML = `${remaining}次${NOT_STARTED_BADGE}`;
-    } else {
-      usageEl.innerText = `${remaining}次`;
-    }
-
-    resetEl.innerText = formatAbsoluteTime(resetAfter) || "...";
-  }
-
-  function updateUserRegionDisplay() {
-    const container = document.getElementById("user-region-container");
-    const valueEl = document.getElementById("user-region");
-    if (!container || !valueEl) return;
-    valueEl.innerText = [userRegionValue, billingCurrency].filter(Boolean).join(" / ") || "...";
-    container.style.display = "block";
-  }
-
-  function updateUserRegion(country, region) {
-    if (!isChatgptMode || typeof country !== "string" || !country.trim()) return;
-
-    const parts = [country.trim()];
-    if (typeof region === "string" && region.trim()) {
-      parts.push(region.trim());
-    }
-    userRegionValue = parts.join(" / ");
-    updateUserRegionDisplay();
-  }
-
-  function updateBillingCurrency(currency) {
-    if (!isChatgptMode || typeof currency !== "string" || !currency.trim()) return;
-    billingCurrency = currency.trim().toUpperCase();
-    updateUserRegionDisplay();
-  }
-
-  function updateChatgptLocaleInfo() {
-    const container = document.getElementById("locale-info-container");
-    const valueEl = document.getElementById("locale-info");
-    if (!container || !valueEl) return;
-    valueEl.innerText =
-      [chatgptRuntimeEnvironmentState?.timeZone, chatgptRuntimeEnvironmentState?.locale]
-        .filter(Boolean)
-        .join(" / ") || "...";
-    container.style.display = "block";
-  }
-
-  let memoryUsageTokens = null;
-  let memoryMaxTokensValue = null;
-  function updateMemoryUsage(memoryNumTokens, memoryMaxTokens) {
-    if (!isChatgptMode) return;
-    const section = document.getElementById("memory-section");
-    const valueEl = document.getElementById("memory-usage");
-    if (!section || !valueEl) return;
-
-    const valid =
-      typeof memoryNumTokens === "number" &&
-      typeof memoryMaxTokens === "number" &&
-      memoryMaxTokens > 0;
-
-    if (valid) {
-      memoryUsageTokens = memoryNumTokens;
-      memoryMaxTokensValue = memoryMaxTokens;
-    }
-
-    if (typeof memoryUsageTokens === "number" && typeof memoryMaxTokensValue === "number") {
-      valueEl.innerText = `${memoryUsageTokens}/${memoryMaxTokensValue}`;
-      section.style.display = "block";
-    } else {
-      valueEl.innerText = "...";
-      section.style.display = "none";
-    }
-  }
-
-  function updatePersona(persona) {
-    if (!isChatgptMode || typeof persona !== "string" || !persona) return;
-    const container = document.getElementById("persona-container");
-    const valueEl = document.getElementById("persona");
-    if (!container || !valueEl) return;
-    valueEl.innerText = persona;
-    container.style.display = "block";
-  }
-
-  if (isChatgptMode) {
-    pageWindow.addEventListener("message", (event) => {
-      if (event.origin !== pageWindow.location.origin) return;
-      updatePersona(event.data?.result?.cachedChatReq?.persona);
-    });
-  }
-
-  // 拦截 fetch 请求
-  const originalFetch = pageWindow.fetch.bind(pageWindow);
-  pageWindow.fetch = async function (resource, options) {
-    const response = await originalFetch(resource, options);
-    observeResponse(resource, options, response).catch((error) => {
-      console.error("[CheckerNext] 读取响应信息出错:", error);
-    });
-    return response;
-  };
-
-  async function observeResponse(resource, options, response) {
-    if (!response.ok) return;
-    const requestUrl = new URL(resource?.url ?? resource, pageWindow.location.href).pathname;
-    const finalMethod = (options?.method ?? resource?.method ?? "GET").toUpperCase();
-
-    if (
-      (requestUrl.includes("/backend-api/sentinel/chat-requirements/prepare") ||
-        requestUrl.includes("/backend-anon/sentinel/chat-requirements/prepare")) &&
-      finalMethod === "POST"
-    ) {
-      if (!isChatgptMode) {
-        return;
-      }
-      try {
-        const data = await response.clone().json();
-        const difficulty = data.proofofwork ? data.proofofwork.difficulty : "...";
-        updatePersona(data.persona);
-        updateDifficultyIndicator(difficulty);
-
-        return;
-      } catch (e) {
-        console.error("[CheckerNext] 处理挑战响应出错:", e);
-        updateDifficultyIndicator("...");
-        return;
-      }
-    }
-
-    if (requestUrl.endsWith("/backend-api/me") && finalMethod === "GET") {
-      if (!isChatgptMode) {
-        return;
-      }
-      try {
-        const data = await response.clone().json();
-        updateUserRegion(
-          typeof data?.country === "string" ? data.country : null,
-          typeof data?.region === "string" ? data.region : null,
-        );
-        return;
-      } catch (e) {
-        console.error("[CheckerNext] 处理用户地区响应出错:", e);
-        return;
-      }
-    }
-
-    if (/\/backend-api\/accounts\/check\/[^/?#]+/.test(requestUrl) && finalMethod === "GET") {
-      if (!isChatgptMode) {
-        return;
-      }
-      try {
-        const data = await response.clone().json();
-        const accountId = data?.account_ordering?.[0];
-        const account = (accountId && data?.accounts?.[accountId]) || data?.accounts?.default;
-        updateBillingCurrency(account?.entitlement?.billing_currency);
-        return;
-      } catch (e) {
-        console.error("[CheckerNext] 处理计费币种响应出错:", e);
-        return;
-      }
-    }
-
-    if (requestUrl.includes("/backend-api/memories") && finalMethod === "GET") {
-      if (!isChatgptMode) {
-        return;
-      }
-      try {
-        const data = await response.clone().json();
-        updateMemoryUsage(
-          typeof data?.memory_num_tokens === "number" ? data.memory_num_tokens : null,
-          typeof data?.memory_max_tokens === "number" ? data.memory_max_tokens : null,
-        );
-        return;
-      } catch (e) {
-        console.error("[CheckerNext] 处理记忆用量响应出错:", e);
-        return;
-      }
-    }
-
-    if (requestUrl.includes("/backend-api/conversation/init") && finalMethod === "POST") {
-      const { signal = resource?.signal } = options ?? {};
-      let data;
-      try {
-        data = await response.clone().json();
-      } catch (e) {
-        if (signal?.aborted && (e === signal.reason || e?.name === "AbortError")) return;
-        console.error("[CheckerNext] 读取功能用量响应出错:", e);
-        return;
-      }
-      if (Array.isArray(data.limits_progress)) {
-        for (const limit of data.limits_progress) {
-          const config = CHATGPT_FEATURE_LIMITS[limit.feature_name];
-          if (Array.isArray(config)) {
-            updateChatgptFeatureLimit(config, limit.remaining, limit.reset_after);
-          }
-        }
-      }
-      return;
-    }
-
-    if (/\/backend-api\/wham\/usage\/?$/.test(requestUrl) && finalMethod === "GET") {
-      try {
-        const data = await response.clone().json();
-        updateCodexInfo(getCodexUsageWindows(data));
-        updateCodexCredits(data?.credits);
-        updateCodexResetCredits(data?.rate_limit_reset_credits);
-        return;
-      } catch (e) {
-        console.error("[CheckerNext] 处理 Codex 响应出错:", e);
-        return;
-      }
-    }
-
-    if (
-      /\/backend-api\/wham\/rate-limit-reset-credits\/?$/.test(requestUrl) &&
-      finalMethod === "GET"
-    ) {
-      try {
-        updateCodexResetCredits(await response.clone().json());
-        return;
-      } catch (e) {
-        console.error("[CheckerNext] 处理 Codex 重置机会响应出错:", e);
-        return;
-      }
-    }
-  }
 })();
