@@ -3562,29 +3562,27 @@
     }
 
     {
-      bridge.analysis = (fn) =>
-        function (props) {
-          return native.createElement(
-            fn,
-            chatgptAutoCollapseEnabled ? { ...props, defaultExpanded: false } : props,
-          );
-        };
-
-      patchSource(
+      const isAnalysisActivity = (source) =>
+        source.includes("defaultExpanded:") &&
+        source.includes(".code.length") &&
+        source.includes(".output.length");
+      wrapComponent(
         "分析内容模块",
-        (source) => source.includes('"chatgpt.pythonExecution.status"'),
-        (analysis) => {
-          const activity = declared(
-            analysis,
-            "分析内容组件",
-            (source) =>
-              source.includes("defaultExpanded:") &&
-              source.includes(".code.length") &&
-              source.includes(".output.length"),
-          );
-          append(analysis, `${activity}=${api}.analysis(${activity});`);
-        },
-        { page: "chat", use: (items) => items.collapse },
+        (source) =>
+          source.includes('"chatgpt.pythonExecution.status"') && isAnalysisActivity(source),
+        [
+          [
+            isAnalysisActivity,
+            (fn) =>
+              function (props) {
+                return native.createElement(
+                  fn,
+                  chatgptAutoCollapseEnabled ? { ...props, defaultExpanded: false } : props,
+                );
+              },
+          ],
+        ],
+        { page: "chat", use: (items) => items.collapse, after: [reactModule] },
       );
     }
 
