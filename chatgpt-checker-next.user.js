@@ -978,114 +978,7 @@
     const origins = new Map();
     const customModels = new Map();
     const controls = new Set();
-    let modelState = null;
-    let homeOrigin;
     let scheduled = false;
-    let lastState;
-
-    const getModelSelects = () => {
-      const origin = document.getElementById("chatgpt-runtime-origin");
-      const model = document.getElementById("chatgpt-runtime-model");
-      const thinking = document.getElementById("chatgpt-runtime-thinking");
-      return origin instanceof HTMLSelectElement &&
-        model instanceof HTMLSelectElement &&
-        thinking instanceof HTMLSelectElement
-        ? { origin, model, thinking }
-        : null;
-    };
-
-    const renderModelOptions = (nextModel, nextThinking) => {
-      const selects = getModelSelects();
-      if (!selects) return;
-      const modelVal =
-        typeof nextModel === "string"
-          ? nextModel
-          : selects.model.value === CUSTOM_OPTION
-            ? ""
-            : selects.model.value;
-      const thinkingVal =
-        typeof nextThinking === "string"
-          ? nextThinking
-          : selects.thinking.value === CUSTOM_OPTION
-            ? ""
-            : selects.thinking.value;
-      const models = selects.origin.value === modelState?.origin ? modelState.models : [];
-      const placeholder =
-        !modelState || modelState.loading
-          ? "读取中…"
-          : modelState.origin === "dot"
-            ? "Dot 默认"
-            : "默认";
-
-      const modelOpts = modelVal ? [] : [createOption("", placeholder, true)];
-      for (const m of models) {
-        modelOpts.push(
-          createOption(m.slug, m.title === m.slug ? m.slug : `${m.slug}（${m.title}）`),
-        );
-      }
-      if (modelVal && !models.some((m) => m.slug === modelVal)) {
-        modelOpts.push(createOption(modelVal));
-      }
-      modelOpts.push(createOption(CUSTOM_OPTION, "自定义…"));
-      selects.model.replaceChildren(...modelOpts);
-      selects.model.value = modelVal;
-
-      const efforts = [
-        ...new Set(
-          models.find((m) => m.slug === modelVal)?.thinkingEfforts ??
-            (modelState?.origin === "dot" && !modelVal
-              ? models.flatMap((m) => m.thinkingEfforts)
-              : []),
-        ),
-      ].map(String);
-      const thinkingOpts = [
-        modelState?.available ? createOption("", "未指定") : createOption("", placeholder, true),
-        ...efforts.map((e) => createOption(e)),
-      ];
-      if (thinkingVal && !efforts.includes(thinkingVal)) {
-        thinkingOpts.push(createOption(thinkingVal));
-      }
-      thinkingOpts.push(createOption(CUSTOM_OPTION, "自定义…"));
-      selects.thinking.replaceChildren(...thinkingOpts);
-      selects.thinking.value = thinkingVal;
-    };
-
-    const renderModelControls = () => {
-      if (!isChatgptMode) return;
-      renderInjectionStatus();
-      const selects = getModelSelects();
-      if (!selects) return;
-      const pageKey = location.pathname + location.search;
-      const pageChanged = selects.model.dataset.page !== pageKey;
-      selects.model.dataset.page = pageKey;
-      const isDot = modelState?.origin === "dot";
-      const disabled = !injectionStarted || !modelState?.available;
-      selects.origin.disabled = disabled || isDot;
-      selects.origin.querySelector('[value="dot"]').hidden = !isDot;
-      selects.model.disabled = disabled;
-      selects.thinking.disabled = disabled;
-      if (modelState && (pageChanged || document.activeElement !== selects.origin)) {
-        selects.origin.value = modelState.origin;
-      }
-      const errorEl = document.getElementById("chatgpt-runtime-error");
-      if (errorEl) {
-        errorEl.textContent = modelState?.error ?? "";
-        errorEl.hidden = !modelState?.error;
-      }
-      const pick = (el, val) =>
-        modelState && (pageChanged || document.activeElement !== el)
-          ? val
-          : pageChanged
-            ? ""
-            : undefined;
-      renderModelOptions(
-        pick(selects.model, modelState?.model ?? ""),
-        pick(
-          selects.thinking,
-          typeof modelState?.thinkingEffort === "string" ? modelState.thinkingEffort : "",
-        ),
-      );
-    };
 
     const activeControl = () =>
       [...controls].findLast(
@@ -1095,50 +988,126 @@
           (c.route.search ?? "") === location.search,
       );
 
-    const scheduleState = () => {
-      if (scheduled) return;
-      scheduled = true;
-      queueMicrotask(() => {
-        scheduled = false;
-        const active = activeControl();
-        const isDot = active?.kind === "dot";
-        const model = active?.selectedModel;
-        const state = {
-          ready: true,
-          pathname: location.pathname,
-          search: location.search,
-          available: Boolean(
-            active && !active.loading && (isDot || (model?.slug && active.onModelChange)),
-          ),
-          loading: active?.loading ?? true,
-          origin: isDot ? "dot" : active?.isWorkConversation ? "work" : "chat",
-          model: model?.slug?.trim() || null,
-          thinkingEffort: model?.thinkingEffort ?? null,
-          models: active?.models ?? [],
-          error: active?.error ?? active?.sourceError ?? null,
-        };
-        const serialized = JSON.stringify(state);
-        if (serialized === lastState) return;
-        lastState = serialized;
-        modelState = state;
-        if (state.error) reportFailure(`ChatGPT 运行时模型出错：${state.error}`);
-        renderModelControls();
-      });
+    const getModelSelects = () => {
+      const origin = byId("chatgpt-runtime-origin");
+      const model = byId("chatgpt-runtime-model");
+      const thinking = byId("chatgpt-runtime-thinking");
+      return origin instanceof HTMLSelectElement &&
+        model instanceof HTMLSelectElement &&
+        thinking instanceof HTMLSelectElement
+        ? { origin, model, thinking }
+        : null;
     };
 
-    const requestModelState = () => {
-      if (!isChatgptMode || !injectionStarted) return;
-      lastState = undefined;
-      scheduleState();
+    const readView = () => {
+      const active = activeControl();
+      const isDot = active?.kind === "dot";
+      const selected = active?.selectedModel;
+      return {
+        active,
+        isDot,
+        origin: isDot ? "dot" : active?.isWorkConversation ? "work" : "chat",
+        available: Boolean(
+          active && !active.loading && (isDot || (selected?.slug && active.onModelChange)),
+        ),
+        loading: active?.loading ?? true,
+        model: selected?.slug?.trim() || "",
+        thinking: typeof selected?.thinkingEffort === "string" ? selected.thinkingEffort : "",
+        models: active?.models ?? [],
+        error: active?.error ?? active?.sourceError ?? "",
+      };
+    };
+
+    const fillSelect = (select, val, head, pairs) => {
+      const opts = head ? [head] : [];
+      for (const [v, text] of pairs) opts.push(createOption(v, text));
+      if (val && !pairs.some(([v]) => v === val)) opts.push(createOption(val));
+      opts.push(createOption(CUSTOM_OPTION, "自定义…"));
+      select.replaceChildren(...opts);
+      select.value = val;
+    };
+
+    const renderModelOptions = (selects, nextModel, nextThinking, view = readView()) => {
+      const keep = (val, sel) =>
+        typeof val === "string" ? val : sel.value === CUSTOM_OPTION ? "" : sel.value;
+      const modelVal = keep(nextModel, selects.model);
+      const thinkingVal = keep(nextThinking, selects.thinking);
+      const models = selects.origin.value === view.origin ? view.models : [];
+      const placeholder = view.loading ? "读取中…" : view.isDot ? "Dot 默认" : "默认";
+
+      fillSelect(
+        selects.model,
+        modelVal,
+        modelVal ? null : createOption("", placeholder, true),
+        models.map((m) => [m.slug, m.title === m.slug ? m.slug : `${m.slug}（${m.title}）`]),
+      );
+      const efforts = [
+        ...new Set(
+          models.find((m) => m.slug === modelVal)?.thinkingEfforts ??
+            (view.isDot && !modelVal ? models.flatMap((m) => m.thinkingEfforts) : []),
+        ),
+      ].map(String);
+      fillSelect(
+        selects.thinking,
+        thinkingVal,
+        createOption("", view.available ? "未指定" : placeholder, !view.available),
+        efforts.map((e) => [e, e]),
+      );
+    };
+
+    const renderModelControls = (selects) => {
+      if (!isChatgptMode) return;
+      renderInjectionStatus();
+      const view = readView();
+      if (view.error) reportFailure(`ChatGPT 运行时模型出错：${view.error}`);
+      selects ??= getModelSelects();
+      if (!selects) return;
+      const pageKey = location.pathname + location.search;
+      const pageChanged = selects.model.dataset.page !== pageKey;
+      selects.model.dataset.page = pageKey;
+      const disabled = !injectionStarted || !view.available;
+      selects.origin.disabled = disabled || view.isDot;
+      selects.origin.querySelector('[value="dot"]').hidden = !view.isDot;
+      selects.model.disabled = disabled;
+      selects.thinking.disabled = disabled;
+      if (view.active && (pageChanged || document.activeElement !== selects.origin)) {
+        selects.origin.value = view.origin;
+      }
+      const errorEl = byId("chatgpt-runtime-error");
+      if (errorEl) {
+        errorEl.textContent = view.error;
+        errorEl.hidden = !view.error;
+      }
+      const pick = (sel, val) =>
+        view.active && (pageChanged || document.activeElement !== sel)
+          ? val
+          : pageChanged
+            ? ""
+            : undefined;
+      renderModelOptions(
+        selects,
+        pick(selects.model, view.model),
+        pick(selects.thinking, view.thinking),
+        view,
+      );
+    };
+
+    const scheduleState = () => {
+      if (!scheduled) {
+        scheduled = true;
+        queueMicrotask(() => {
+          scheduled = false;
+          renderModelControls();
+        });
+      }
     };
 
     const useControl = (scope, value) => {
       const control = native.useRef({}).current;
       const route = scope.getOwnValue(native.routeScope);
       native.useLayoutEffect(() => {
-        if (control.route !== route || control.conversationId !== value.conversationId) {
+        if (control.route !== route || control.conversationId !== value.conversationId)
           control.error = null;
-        }
         Object.assign(control, value, { scope, route });
         controls.add(control);
         scheduleState();
@@ -1154,28 +1123,20 @@
       return origin === undefined ? conv : { ...conv, conversation_origin: origin };
     };
 
-    const modelOptions = (data) => [
-      ...(data?.options ?? []),
-      ...(data?.chatAlphaOptions ?? []),
-      ...(data?.internalOptions ?? []),
-      ...(data?.versionOptions?.flatMap((v) => v.options) ?? []),
-    ];
-
     const extendModels = (data) => {
       if (!data || customModels.size === 0) return data;
-      let modelConfigBySlug = data.modelConfigBySlug;
-      let internalOptions = data.internalOptions;
-      const options = modelOptions(data);
+      let changed = false;
+      const slugs = { ...data.modelConfigBySlug };
+      const internal = [...(data.internalOptions ?? [])];
+      const options = native.modelOptions(data);
       for (const [slug, efforts] of customModels) {
-        const model = modelConfigBySlug?.[slug] ?? { title: slug };
+        const model = slugs[slug] ?? { title: slug };
         const additions = [...efforts].filter(
           (e) => e !== null && !model.thinkingEfforts?.some((item) => item.thinking_effort === e),
         );
-        if (!modelConfigBySlug?.[slug] || additions.length) {
-          if (modelConfigBySlug === data.modelConfigBySlug) {
-            modelConfigBySlug = { ...modelConfigBySlug };
-          }
-          modelConfigBySlug[slug] = additions.length
+        if (!slugs[slug] || additions.length) {
+          changed = true;
+          slugs[slug] = additions.length
             ? {
                 ...model,
                 thinkingEfforts: [
@@ -1186,17 +1147,12 @@
             : model;
         }
         for (const thinkingEffort of efforts) {
-          if (
-            options.some((o) => o.slug === slug && (o.thinkingEffort ?? null) === thinkingEffort)
-          ) {
+          if (options.some((o) => o.slug === slug && (o.thinkingEffort ?? null) === thinkingEffort))
             continue;
-          }
           const option = options.find((item) => item.slug === slug);
           const title = model.title ?? option?.modelTitle ?? slug;
-          if (internalOptions === data.internalOptions) {
-            internalOptions = [...(internalOptions ?? [])];
-          }
-          internalOptions.push({
+          changed = true;
+          internal.push({
             ...option,
             slug,
             thinkingEffort,
@@ -1206,10 +1162,7 @@
           });
         }
       }
-      return modelConfigBySlug === data.modelConfigBySlug &&
-        internalOptions === data.internalOptions
-        ? data
-        : { ...data, modelConfigBySlug, internalOptions };
+      return changed ? { ...data, modelConfigBySlug: slugs, internalOptions: internal } : data;
     };
 
     const applyModelDetail = async (detail) => {
@@ -1222,85 +1175,76 @@
         if (!active) throw new Error("当前页面的模型控件尚未载入");
         if (active.kind === "dot") {
           const settings = {};
-          if (typeof detail.model === "string" && detail.model) settings.model = detail.model;
+          if (detail.model) settings.model = detail.model;
           if (Object.hasOwn(detail, "thinkingEffort")) settings.effort = detail.thinkingEffort;
           if (!Object.keys(settings).length) return;
           const applied = await native
             .threadClient(active.scope, active.hostId)
-            .updateThreadSettingsForNextTurn(active.conversationId, settings);
+            .updateThreadSettingsForNextTurn(conversationId, settings);
           if (!applied) throw new Error("线程模型设置未应用");
           return;
         }
         if (detail.origin === "chat" || detail.origin === "work") {
           if (getPage() === "chat") {
-            const conv = shared.conversations.get(conversationId);
-            if (!conv || !shared.appScope) throw new Error("当前会话状态尚未载入");
+            if (!conversationId || !shared.appScope) throw new Error("当前会话状态尚未载入");
             const origin = detail.origin === "work" ? "tpp" : null;
-            origins.set(conv.id, origin);
-            const serverId = shared.appScope.get(native.serverId, conv.id);
+            const serverId = shared.appScope.get(native.serverId, conversationId);
+            origins.set(conversationId, origin);
             if (serverId) origins.set(serverId, origin);
-            native.setOrigin(shared.appScope, conv.id, origin);
+            native.setOrigin(shared.appScope, conversationId, origin);
             shared.appScope.queryClient.setQueryData(
-              ["chatgpt-conversation", serverId ?? conv.id],
+              ["chatgpt-conversation", serverId ?? conversationId],
               applyOrigin,
             );
           } else {
-            if (shared.homeScope?.pathname !== location.pathname) {
+            if (shared.homeScope?.pathname !== location.pathname)
               throw new Error("新会话状态尚未载入");
-            }
-            homeOrigin = detail.origin;
             native.setHome(shared.homeScope.scope, detail.origin);
           }
         }
-        let model;
-        if (typeof detail.model === "string" && detail.model) {
-          const versions = active.catalog?.versionOptions ?? [];
-          const version =
-            versions.find((v) => v.id === "latest" && v.slugs?.includes(detail.model)) ??
-            versions.find((v) => v.slugs?.includes(detail.model));
-          const defaultEffort =
-            active.catalog?.defaultThinkingEffortByModelSlug?.[detail.model] ?? null;
-          const options = modelOptions(active.catalog);
-          const opt =
-            options.find(
-              (o) => o.slug === detail.model && (o.thinkingEffort ?? null) === defaultEffort,
-            ) ?? options.find((o) => o.slug === detail.model);
-          model = {
-            slug: detail.model,
-            thinkingEffort: defaultEffort ?? opt?.thinkingEffort ?? null,
-            versionId: version?.id ?? null,
+        if (detail.model || Object.hasOwn(detail, "thinkingEffort")) {
+          const { catalog } = active;
+          const slug = detail.model || active.selectedModel.slug;
+          const explicitEffort = Object.hasOwn(detail, "thinkingEffort");
+          const selected = native.resolveModel(
+            catalog,
+            slug,
+            explicitEffort ? detail.thinkingEffort : null,
+          );
+          const known =
+            catalog.modelConfigBySlug?.[slug] ||
+            native.modelOptions(catalog).some((o) => o.slug === slug);
+          if (known && !selected && !native.resolveModel(catalog, slug))
+            throw new Error("模型在当前目录中不可用");
+          const model = {
+            slug,
+            thinkingEffort: explicitEffort
+              ? detail.thinkingEffort
+              : (selected?.option.thinkingEffort ??
+                catalog.defaultThinkingEffortByModelSlug?.[slug] ??
+                null),
+            versionId:
+              selected?.versionId ?? (detail.model ? null : active.selectedModel.versionId),
           };
-        }
-        if (Object.hasOwn(detail, "thinkingEffort")) {
-          model = { ...(model ?? active.selectedModel), thinkingEffort: detail.thinkingEffort };
-        }
-        if (model) {
-          let efforts = customModels.get(model.slug);
-          if (!efforts) {
-            efforts = new Set();
-            customModels.set(model.slug, efforts);
-          }
-          const effort = model.thinkingEffort ?? null;
-          if (!efforts.has(effort)) {
-            efforts.add(effort);
-            active.scope.queryClient.setQueriesData(
-              {
-                predicate: ({ queryKey }) =>
-                  ["chatgpt-models", "chatgpt-tpp-models"].includes(queryKey[0]),
-              },
-              (data) => {
-                const extended = extendModels(data);
-                return extended === data ? undefined : extended;
-              },
-            );
-          }
           if (
-            !detail.model &&
-            Object.hasOwn(detail, "thinkingEffort") &&
-            active.onThinkingEffortChange
+            !selected ||
+            (explicitEffort &&
+              model.thinkingEffort != null &&
+              selected.option.thinkingEffort !== model.thinkingEffort)
           ) {
-            await active.onThinkingEffortChange(detail.thinkingEffort);
-          } else await active.onModelChange(model);
+            const efforts = customModels.get(slug) ?? new Set();
+            if (!efforts.has(model.thinkingEffort)) {
+              efforts.add(model.thinkingEffort);
+              customModels.set(slug, efforts);
+              active.scope.queryClient.setQueriesData(
+                { predicate: ({ queryKey }) => /^chatgpt-(?:tpp-)?models$/.test(queryKey[0]) },
+                extendModels,
+              );
+            }
+          }
+          if (!detail.model && active.onThinkingEffortChange)
+            await active.onThinkingEffortChange(model.thinkingEffort);
+          else await active.onModelChange(model);
         }
         scheduleState();
       } catch (error) {
@@ -1329,15 +1273,17 @@
               thinkingEfforts: (m.thinkingEfforts ?? []).map((e) => e.thinking_effort),
             });
           }
-          for (const opt of modelOptions(props.models)) {
+          for (const opt of native.modelOptions(props.models)) {
             let m = catalog.get(opt.slug);
             if (!m) {
-              m = {
-                slug: opt.slug,
-                title: opt.modelTitle ?? opt.title ?? opt.slug,
-                thinkingEfforts: [],
-              };
-              catalog.set(opt.slug, m);
+              catalog.set(
+                opt.slug,
+                (m = {
+                  slug: opt.slug,
+                  title: opt.modelTitle ?? opt.title ?? opt.slug,
+                  thinkingEfforts: [],
+                }),
+              );
             }
             if (opt.thinkingEffort != null && !m.thinkingEfforts.includes(opt.thinkingEffort)) {
               m.thinkingEfforts.push(opt.thinkingEffort);
@@ -1368,12 +1314,12 @@
       (s) => threadSettingsRe.test(s),
       (exportsObject, source) => {
         const settings = source.match(threadSettingsRe)[1];
-        const hostPattern = new RegExp(
+        const hostRe = new RegExp(
           `${RegExp.escape(settings)},\\{hostId:[^{}]*?\\(([\\w$.]+),[\\w$]+\\),threadId:`,
           "g",
         );
-        const host = single([...source.matchAll(hostPattern)], "任务宿主状态")[1];
-        const getters = parseExportGetters(source);
+        const host = single([...source.matchAll(hostRe)], "任务宿主状态")[1];
+        const getters = parseExports(source);
         native.threadHost = findExportBySymbol(exportsObject, getters, host, "threadHost 原生导出");
         native.threadSettings = findExportBySymbol(
           exportsObject,
@@ -1418,14 +1364,11 @@
           );
           const settings = native.useValue(native.threadSettings, key);
           const model = settings?.model?.trim() || null;
-          const additionalAvailableModels = native.useMemo(
-            () => new Set(model ? [model] : []),
-            [model],
-          );
+          const extra = native.useMemo(() => new Set(model ? [model] : []), [model]);
           const catalog = native.useThreadModels({
             hostId,
             enabled: active,
-            additionalAvailableModels,
+            additionalAvailableModels: extra,
           });
           const models = native.useMemo(
             () =>
@@ -1451,32 +1394,21 @@
       { page: "dot" },
     );
 
-    const convOriginRe =
-      /function(?: [\w$]+)?\([\w$]+,[\w$]+,([\w$]+)\)\{[^{}]*\{[^{}]*conversationOrigin:\1\?\?null\}/;
-    bind("setOrigin", "会话状态模块", (s) => convOriginRe.test(s), (s) => convOriginRe.test(s));
+    const isConvOrigin = (s) =>
+      /function(?: [\w$]+)?\([\w$]+,[\w$]+,([\w$]+)\)\{[^{}]*\{[^{}]*conversationOrigin:\1\?\?null\}/.test(
+        s,
+      );
+    bind("setOrigin", "会话状态模块", isConvOrigin, isConvOrigin);
 
-    const convStoreRe = /\.set\([\w$.]+,[\w$.]+,[\w$]+\.conversationOrigin\)/;
-    wrap(
-      "会话存储模块",
-      (s) => convStoreRe.test(s),
-      (s) => convStoreRe.test(s),
-      (fn, source) => {
-        const [, serverRef] = single(
-          [...source.matchAll(/previousConversationId:[\w$]+\.get\(([\w$]+\.[\w$]+),[\w$]+\)/g)],
-          "会话 ID 状态",
-        );
-        bindModuleRef("serverId", imported(source, serverRef, "会话 ID 状态导入"));
-        return (scope, conv, ...args) => {
-          const origin = origins.get(conv.conversationId);
-          return fn(
-            scope,
-            origin === undefined ? conv : { ...conv, conversationOrigin: origin },
-            ...args,
-          );
-        };
-      },
-      { provides: ["serverId"] },
-    );
+    const isConvStore = (s) => /\.set\([\w$.]+,[\w$.]+,[\w$]+\.conversationOrigin\)/.test(s);
+    wrap("会话存储模块", isConvStore, isConvStore, (fn) => (scope, conv, ...args) => {
+      const origin = origins.get(conv.conversationId);
+      return fn(
+        scope,
+        origin === undefined ? conv : { ...conv, conversationOrigin: origin },
+        ...args,
+      );
+    });
 
     wrap(
       "会话查询模块",
@@ -1502,68 +1434,38 @@
         s.includes('"oai-chat-surface-mode"') &&
         s.includes("persistedMode:"),
       (s) => s.includes('"chat"===') && s.includes(".set("),
+      { page: "home", use: (items) => items.model },
     );
 
     hook(
-      "工作区权限模块",
-      (s) =>
-        s.includes('"chatgpt.workspace.feature.chat.disable"') &&
-        s.includes('Unrestricted:"unrestricted"'),
-      (exportsObject, source) => {
-        const [, symbol] = single(
-          [
-            ...source.matchAll(
-              /([\w$]+)=\(0,[\w$.]+\)\([\w$.]+,[\w$]+=>\{let\{get:[\w$]+\}=[\w$]+;return [\w$]+\([\w$]+\)!==[\w$]+\.Unrestricted\}\)/g,
-            ),
-          ],
-          "工作区限制选择器",
-        );
-        const selector = findExportBySymbol(
-          exportsObject,
-          parseExportGetters(source),
-          symbol,
-          "工作区限制导出",
-        );
-        if (typeof selector?.resolve !== "function") {
-          throw new Error("工作区限制解析接口未识别");
-        }
-        const patched = new WeakSet();
-        const rawResolve = selector.resolve;
-        selector.resolve = function (...args) {
-          const signal = rawResolve.apply(this, args);
-          if (signal && !patched.has(signal)) {
-            patched.add(signal);
-            const rawGet = signal.get.bind(signal);
-            const rawLatest = signal.latest.bind(signal);
-            signal.get = () => (homeOrigin === "chat" ? false : rawGet());
-            signal.latest = (sentinel) => (homeOrigin === "chat" ? false : rawLatest(sentinel));
-          }
-          return signal;
-        };
-      },
-    );
-
-    wrap(
-      "模型解析模块",
+      "模型目录模块",
       (s) => s.includes("workspace_model_policy") && s.includes("modelConfigBySlug"),
-      (s) =>
-        s.includes("modelConfigBySlug:") &&
-        s.includes("internalOptions:") &&
-        s.includes("workspaceModelPolicy:"),
-      (fn) =>
-        function (...args) {
-          return extendModels(fn.apply(this, args));
-        },
-    );
-
-    wrap(
-      "模型额度模块",
-      (s) => s.includes("using_default_model_slug") && s.includes("showAccountUsageBanner:"),
-      (s) => s.includes("using_default_model_slug") && s.includes("versionId:"),
-      (fn) =>
-        function (catalog, model, ...rest) {
-          return customModels.has(model?.slug) ? model : fn.call(this, catalog, model, ...rest);
-        },
+      (exports) => {
+        bindFunctions(exports, {
+          modelOptions: (s) => /^[^{]*\{return [\w$]+\([\w$]+\)\.flat\(\)\}$/.test(s),
+          resolveModel: (s, fn) =>
+            fn.length === 2 &&
+            s.includes("defaultThinkingEffortByModelSlug") &&
+            s.includes(".isAvailable") &&
+            s.includes("versionId:"),
+        });
+        wrapExport(
+          exports,
+          "目录解析",
+          (s) =>
+            s.includes("modelConfigBySlug:") &&
+            s.includes("internalOptions:") &&
+            s.includes("workspaceModelPolicy:"),
+          (fn) =>
+            function (...args) {
+              return extendModels(fn.apply(this, args));
+            },
+        );
+      },
+      {
+        use: (items, page) => page !== "dot" && items.model,
+        provides: ["modelOptions", "resolveModel"],
+      },
     );
 
     if (isChatgptMode) pageWindow.navigation?.addEventListener("currententrychange", scheduleState);
@@ -1571,7 +1473,7 @@
     defineFeature({
       itemKey: "model",
       active: () => "运行时模型切换",
-      onPanelOpen: requestModelState,
+      onPanelOpen: renderModelControls,
       mount() {
         const selects = isChatgptMode ? getModelSelects() : null;
         if (!selects) return;
@@ -1580,7 +1482,7 @@
           select.addEventListener("focus", () => {
             prev = select.value;
           });
-          select.addEventListener("blur", renderModelControls);
+          select.addEventListener("blur", () => renderModelControls(selects));
           select.addEventListener("change", () => {
             if (select.value === CUSTOM_OPTION) {
               const custom = pageWindow.prompt(promptLabel, prev)?.trim();
@@ -1600,18 +1502,17 @@
         selects.origin.addEventListener("change", () => {
           selects.model.value = "";
           selects.thinking.value = "";
-          renderModelOptions();
+          renderModelOptions(selects);
           void applyModelDetail({ origin: selects.origin.value });
         });
         bindCustom(selects.model, "输入模型 slug", (model) => {
-          renderModelOptions();
+          renderModelOptions(selects);
           if (model) void applyModelDetail({ model });
         });
         bindCustom(selects.thinking, "输入思考强度", (effort) => {
           void applyModelDetail({ thinkingEffort: effort || null });
         });
-        renderModelControls();
-        requestModelState();
+        renderModelControls(selects);
       },
     });
   }
