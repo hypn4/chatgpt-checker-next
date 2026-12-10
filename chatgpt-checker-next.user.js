@@ -938,11 +938,13 @@
           const button = fn(props);
           const href = enabled && !button.props.disabled && sidebarHref(props);
           if (!href) return button;
-          const { type, disabled, onClick, ...attributes } = button.props;
+          const attributes = { ...button.props };
+          delete attributes.type;
+          delete attributes.disabled;
           return native.createElement("a", {
             ...attributes,
             href,
-            onClick: onClick ? sidebarClick(onClick) : undefined,
+            onClick: attributes.onClick ? sidebarClick(attributes.onClick) : undefined,
           });
         };
       },
@@ -3422,16 +3424,6 @@
     };
   }
 
-  function updateToggleStyle(slider, sliderDot, enabled) {
-    if (enabled) {
-      slider.style.backgroundColor = "#4CAF50";
-      sliderDot.style.transform = "translateX(12px)";
-    } else {
-      slider.style.backgroundColor = "#555";
-      sliderDot.style.transform = "translateX(0)";
-    }
-  }
-
   async function updateChatgptFakePlan() {
     refreshChatgptModuleState();
     if (!chatgptModuleInjectionStarted) return;
@@ -3445,8 +3437,6 @@
   function updateChatgptFakePlanControls() {
     const select = document.getElementById("chatgpt-fake-plan-select");
     const toggle = document.getElementById("chatgpt-fake-plan-toggle");
-    const slider = document.getElementById("chatgpt-fake-plan-slider");
-    const sliderDot = document.getElementById("chatgpt-fake-plan-slider-dot");
     if (!(select instanceof HTMLSelectElement)) return;
 
     const selectedPlan = chatgptPlanTypes?.includes(chatgptFakePlanValue);
@@ -3467,14 +3457,9 @@
     select.value = selectedPlan ? chatgptFakePlanValue : "";
     select.disabled = !chatgptPlanTypes;
 
-    if (
-      toggle instanceof HTMLInputElement &&
-      slider instanceof HTMLElement &&
-      sliderDot instanceof HTMLElement
-    ) {
+    if (toggle instanceof HTMLInputElement) {
       toggle.checked = Boolean(selectedPlan && chatgptFakePlanEnabled);
       toggle.disabled = !selectedPlan;
-      updateToggleStyle(slider, sliderDot, toggle.checked);
     }
   }
 
@@ -3576,10 +3561,21 @@
     console.error(`[CheckerNext] ${operation}失败：`, error);
   }
 
+  let activeTooltipTrigger = null;
+
+  function setHelpTooltipText(trigger, text) {
+    if (!trigger) return;
+    trigger.dataset.tooltip = text;
+    if (activeTooltipTrigger === trigger) {
+      const box = document.getElementById("checker-next-tooltip-box");
+      if (box) box.textContent = text;
+    }
+  }
+
   function updateChatgptInjectionStatus() {
     if (!isChatgptMode) return;
     const status = document.getElementById("chatgpt-injection-status");
-    const tooltip = document.getElementById("chatgpt-module-injection-tooltip-box");
+    const trigger = document.getElementById("chatgpt-module-injection-tooltip");
     if (!status) return;
 
     const page = getChatgptPage();
@@ -3628,7 +3624,7 @@
     }
     status.innerText = label;
     status.style.color = color;
-    if (tooltip) tooltip.innerText = description.join("\n\n");
+    setHelpTooltipText(trigger, description.join("\n\n"));
   }
 
   function updateChatgptRuntimeModelControls() {
@@ -3735,6 +3731,19 @@
 
   // 全局状态：记录弹窗是否正在显示
   let isDisplayBoxVisible = false;
+  let iconPrimaryColor = "#888";
+  let iconSecondaryColor = "#666";
+  let panelHoverCheck = null;
+  let powFetched = false;
+  let codexFetched = false;
+
+  window.addEventListener(
+    "mousemove",
+    (event) => {
+      panelHoverCheck?.(event);
+    },
+    true,
+  );
 
   function createElements() {
     if (!document.body) {
@@ -3743,32 +3752,34 @@
     }
 
     if (document.getElementById("checker-next-displayBox")) return;
+    document.getElementById("checker-next-collapsed-indicator")?.remove();
+    document.getElementById("checker-next-tooltip-box")?.remove();
 
-    // 创建显示框
     const displayBox = document.createElement("div");
     displayBox.id = "checker-next-displayBox";
     displayBox.dataset.mode = currentPageMode;
-    displayBox.style.position = "fixed";
-    displayBox.style.top = "50%";
-    displayBox.style.right = "20px";
-    displayBox.style.transform = "translateY(-50%)";
-    displayBox.style.width = "248px";
-    displayBox.style.padding = "0";
-    displayBox.style.maxHeight = "calc(100vh - 20px)";
-    displayBox.style.overflowX = "hidden";
-    displayBox.style.overflowY = "auto";
-    displayBox.style.scrollbarWidth = "thin";
-    displayBox.style.backgroundColor = "rgba(0, 0, 0, 0.7)";
-    displayBox.style.color = "#fff";
-    displayBox.style.fontSize = "14px";
-    displayBox.style.borderRadius = "8px";
-    displayBox.style.boxShadow = "0 4px 8px rgba(0, 0, 0, 0.3)";
-    displayBox.style.zIndex = "10000";
-    displayBox.style.transition = "height 0.3s ease";
-    displayBox.style.opacity = "0";
-    displayBox.style.transform = "translateY(-50%) translateX(4px) scale(0.98)";
-    displayBox.style.pointerEvents = "none";
-    displayBox.style.height = "auto";
+    Object.assign(displayBox.style, {
+      position: "fixed",
+      top: "50%",
+      right: "20px",
+      width: "248px",
+      padding: "0",
+      maxHeight: "calc(100vh - 20px)",
+      overflowX: "hidden",
+      overflowY: "auto",
+      scrollbarWidth: "thin",
+      backgroundColor: "rgba(0, 0, 0, 0.7)",
+      color: "#fff",
+      fontSize: "14px",
+      borderRadius: "8px",
+      boxShadow: "0 4px 8px rgba(0, 0, 0, 0.3)",
+      zIndex: "10000",
+      transition: "height 0.3s ease",
+      opacity: "0",
+      transform: "translateY(-50%) translateX(4px) scale(0.98)",
+      pointerEvents: "none",
+      height: "auto",
+    });
 
     const scriptVersion =
       typeof GM_info === "object" &&
@@ -3777,6 +3788,139 @@
       typeof GM_info.script.version === "string"
         ? GM_info.script.version
         : "";
+
+    const renderHelp = (id, extraStyle = "") =>
+      `<span id="${id}" class="checker-next-help"${extraStyle ? ` style="${extraStyle}"` : ""}>?</span>`;
+    const renderSwitch = (id) => `
+      <label class="checker-next-switch">
+        <input type="checkbox" id="${id}-toggle">
+        <span id="${id}-slider" class="checker-next-slider"></span>
+      </label>`;
+    const renderToggleRow = ({ id, label }) => `
+      <div id="${id}-container" class="checker-next-row">
+        <span>${label}${renderHelp(`${id}-tooltip`)}</span>
+        ${renderSwitch(id)}
+      </div>`;
+
+    const quotaSections = [
+      ["deep-research", "深度研究"],
+      ["image-gen", "图片生成"],
+      ["file-upload", "文件上传"],
+      ["paste-text-to-file", "粘贴文本为文件"],
+    ];
+    const copyToggles = [
+      {
+        id: "chatgpt-copy-button",
+        label: "复制按钮",
+        tooltip: "在右上角显示复制全文按钮。",
+        enabled: () => chatgptCopyButtonEnabled,
+        key: CHATGPT_COPY_BUTTON_ENABLED_KEY,
+        set: (value) => {
+          chatgptCopyButtonEnabled = value;
+          pageWindow.dispatchEvent(new pageWindow.Event(CHATGPT_COPY_EVENT));
+        },
+      },
+      {
+        id: "chatgpt-copy-raw",
+        label: "- 复制原始格式",
+        tooltip: "复制呈现 <Link>、<Cite> 等标签的原始格式。",
+        enabled: () => chatgptCopyRawEnabled,
+        key: CHATGPT_COPY_RAW_KEY,
+        set: (value) => {
+          chatgptCopyRawEnabled = value;
+        },
+      },
+      {
+        id: "chatgpt-copy-details",
+        label: "- 复制思考内容",
+        tooltip: "复制时包含思考与工具调用内容。",
+        enabled: () => chatgptCopyDetailsEnabled,
+        key: CHATGPT_COPY_DETAILS_KEY,
+        set: (value) => {
+          chatgptCopyDetailsEnabled = value;
+        },
+      },
+    ];
+    const extraToggles = [
+      {
+        id: "chatgpt-auto-collapse",
+        label: "收起分析",
+        tooltip: "折叠分析代码块。",
+        enabled: () => chatgptAutoCollapseEnabled,
+        key: CHATGPT_AUTO_COLLAPSE_KEY,
+        set: (value) => {
+          chatgptAutoCollapseEnabled = value;
+        },
+      },
+      {
+        id: "chatgpt-approval",
+        label: "自动批准工具",
+        tooltip: "自动为每次工具请求选择允许。",
+        enabled: () => chatgptApprovalEnabled,
+        key: CHATGPT_APPROVAL_KEY,
+        set: (value) => {
+          chatgptApprovalEnabled = value;
+          pageWindow.dispatchEvent(new pageWindow.Event(CHATGPT_APPROVAL_EVENT));
+        },
+      },
+      {
+        id: "chatgpt-message-info",
+        label: "显示消息时间",
+        tooltip: "在消息末尾显示时间与模型信息。",
+        enabled: () => chatgptMessageInfoEnabled,
+        key: CHATGPT_MESSAGE_INFO_KEY,
+        set: (value) => {
+          chatgptMessageInfoEnabled = value;
+          pageWindow.dispatchEvent(new pageWindow.Event(CHATGPT_MESSAGE_INFO_EVENT));
+        },
+      },
+      {
+        id: "chatgpt-early-actions",
+        label: "提前显示操作栏",
+        tooltip: "思考中提前显示消息底部的操作栏。",
+        enabled: () => chatgptEarlyActionsEnabled,
+        key: CHATGPT_EARLY_ACTIONS_KEY,
+        set: (value) => {
+          chatgptEarlyActionsEnabled = value;
+          pageWindow.dispatchEvent(new pageWindow.Event(CHATGPT_EARLY_ACTIONS_EVENT));
+        },
+      },
+      {
+        id: "chatgpt-new-tab",
+        label: "中键打开链接",
+        tooltip: "让侧栏和菜单支持中键和Ctrl单击。",
+        enabled: () => chatgptNewTabEnabled,
+        key: CHATGPT_NEW_TAB_KEY,
+        set: (value) => {
+          chatgptNewTabEnabled = value;
+          pageWindow.dispatchEvent(new pageWindow.Event(CHATGPT_NEW_TAB_EVENT));
+        },
+      },
+      {
+        id: "chatgpt-selection-popover",
+        label: "禁用划词悬浮窗",
+        tooltip: "隐藏划词和编辑时的悬浮菜单。",
+        enabled: () => chatgptSelectionPopoverDisabled,
+        key: CHATGPT_SELECTION_POPOVER_DISABLED_KEY,
+        set: (value) => {
+          chatgptSelectionPopoverDisabled = value;
+          chatgptSelectionPopoverStyle.media = value ? "all" : "not all";
+        },
+      },
+    ];
+    const allToggles = [
+      {
+        id: "chatgpt-module-injection",
+        tooltip: "正在检查 ChatGPT 模块补丁。",
+        enabled: () => chatgptModuleInjectionEnabled,
+        key: CHATGPT_MODULE_INJECTION_ENABLED_KEY,
+        set: (value) => {
+          chatgptModuleInjectionEnabled = value;
+        },
+      },
+      ...copyToggles,
+      ...extraToggles,
+    ];
 
     const contentWrapper = document.createElement("div");
     contentWrapper.style.padding = "10px";
@@ -3803,26 +3947,19 @@
         #codex-section a:hover {
           text-decoration: underline;
         }
-        #chatgpt-runtime-model-section select {
-          width: 100%;
-          box-sizing: border-box;
-          background-color: #333;
-          color: #fff;
-          border: 0;
-          border-radius: 4px;
-          padding: 4px 8px;
-          font-size: 11px;
-          cursor: pointer;
-          outline: none;
-          line-height: 1em;
+        .checker-next-section {
+          margin-top: 10px;
         }
-      </style>
-      <div id="pow-section">
-        <div style="margin-bottom: 2px;">
-          <strong>ChatGPT</strong>
-        </div>
-        PoW难度：<button type="button" id="difficulty" aria-describedby="tooltip" style="border: 0; padding: 0; background: none; color: inherit; font: inherit; cursor: pointer;">${formatDifficulty(powDifficulty)}</button><span id="difficulty-level" style="margin-left: 3px"></span>
-        <span id="difficulty-tooltip" style="
+        .checker-next-title {
+          margin-bottom: 2px;
+        }
+        .checker-next-row {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+        }
+        #checker-next-tooltip-box:empty { display: none; }
+        .checker-next-help {
           cursor: pointer;
           color: #fff;
           font-size: 12px;
@@ -3834,27 +3971,88 @@
           border-radius: 50%;
           border: 1px solid #fff;
           margin-left: 3px;
-        ">?</span><br>
+        }
+        .checker-next-select,
+        #chatgpt-runtime-model-section select {
+          box-sizing: border-box;
+          background-color: #333;
+          color: #fff;
+          border: 0;
+          border-radius: 4px;
+          padding: 4px 8px;
+          font-size: 11px;
+          cursor: pointer;
+          outline: none;
+          line-height: 1em;
+        }
+        #chatgpt-runtime-model-section select {
+          width: 100%;
+        }
+        .checker-next-switch {
+          position: relative;
+          display: inline-block;
+          width: 28px;
+          height: 16px;
+          cursor: pointer;
+          flex-shrink: 0;
+        }
+        .checker-next-switch input {
+          opacity: 0;
+          width: 0;
+          height: 0;
+        }
+        .checker-next-slider {
+          position: absolute;
+          inset: 0;
+          background-color: #555;
+          transition: 0.3s;
+          border-radius: 16px;
+        }
+        .checker-next-slider::before {
+          content: "";
+          position: absolute;
+          height: 10px;
+          width: 10px;
+          left: 3px;
+          bottom: 3px;
+          background-color: #fff;
+          transition: 0.3s;
+          border-radius: 50%;
+        }
+        .checker-next-switch input:checked + .checker-next-slider {
+          background-color: #4caf50;
+        }
+        .checker-next-switch input:checked + .checker-next-slider::before {
+          transform: translateX(12px);
+        }
+        .checker-next-switch input:disabled + .checker-next-slider {
+          cursor: not-allowed;
+          opacity: 0.6;
+        }
+        .checker-next-footer {
+          margin-top: 12px;
+          padding-top: 8px;
+          border-top: 0.5px solid rgba(255, 255, 255, 0.15);
+          font-size: 10px;
+          color: rgba(255, 255, 255, 0.5);
+          text-align: center;
+          letter-spacing: 0.3px;
+        }
+        .checker-next-footer a {
+          color: inherit;
+          text-decoration: none;
+        }
+      </style>
+      <div id="pow-section">
+        <div class="checker-next-title"><strong>ChatGPT</strong></div>
+        PoW难度：<button type="button" id="difficulty" aria-describedby="checker-next-tooltip-box" style="border: 0; padding: 0; background: none; color: inherit; font: inherit; cursor: pointer;">${formatDifficulty(powDifficulty)}</button><span id="difficulty-level" style="margin-left: 3px"></span>${renderHelp("difficulty-tooltip")}<br>
         <span id="persona-container" style="display: block">用户类型：<span id="persona">...</span></span>
         <span id="user-region-container" style="display: block">用户地区：<span id="user-region">${[userRegionValue, billingCurrency].filter(Boolean).join(" / ") || "..."}</span></span>
         <span id="locale-info-container" style="display: block">时区语言：<span id="locale-info">${[chatgptRuntimeEnvironmentState?.timeZone, chatgptRuntimeEnvironmentState?.locale].filter(Boolean).join(" / ") || "..."}</span></span>
       </div>
-      <div id="chatgpt-runtime-model-section" style="margin-top: 10px;">
+      <div id="chatgpt-runtime-model-section" class="checker-next-section">
         <div style="margin-bottom: 4px;">
-          <strong>模型</strong>
-          <span id="chatgpt-runtime-model-tooltip" style="
-            cursor: pointer;
-            color: #fff;
-            font-size: 12px;
-            display: inline-block;
-            width: 14px;
-            height: 14px;
-            line-height: 14px;
-            text-align: center;
-            border-radius: 50%;
-            border: 1px solid #fff;
-            margin-left: 3px;
-          ">?</span>
+          <strong>模型</strong>${renderHelp("chatgpt-runtime-model-tooltip")}
         </div>
         <div style="display: grid; grid-template-columns: 44px minmax(0, 1fr); gap: 4px; align-items: center;">
           <label for="chatgpt-runtime-origin">模式</label>
@@ -3876,612 +4074,66 @@
         </div>
         <div id="chatgpt-runtime-error" hidden style="margin-top: 4px; font-size: 11px; color: #ff6b6b; overflow-wrap: anywhere;"></div>
       </div>
-      <div id="deep-research-section" style="margin-top: 10px; display: none">
-        <div style="margin-top: 10px; margin-bottom: 2px;">
-          <strong>深度研究</strong>
-        </div>
-        剩余次数：<span id="deep-research-usage">...</span><br>
-        重置时间：<span id="deep-research-reset-time">...</span>
-      </div>
-      <div id="image-gen-section" style="margin-top: 10px; display: none">
-        <div style="margin-top: 10px; margin-bottom: 2px;">
-          <strong>图片生成</strong>
-        </div>
-        剩余次数：<span id="image-gen-usage">...</span><br>
-        重置时间：<span id="image-gen-reset-time">...</span>
-      </div>
-      <div id="file-upload-section" style="margin-top: 10px; display: none">
-        <div style="margin-top: 10px; margin-bottom: 2px;">
-          <strong>文件上传</strong>
-        </div>
-        剩余次数：<span id="file-upload-usage">...</span><br>
-        重置时间：<span id="file-upload-reset-time">...</span>
-      </div>
-      <div id="paste-text-to-file-section" style="margin-top: 10px; display: none">
-        <div style="margin-top: 10px; margin-bottom: 2px;">
-          <strong>粘贴文本为文件</strong>
-        </div>
-        剩余次数：<span id="paste-text-to-file-usage">...</span><br>
-        重置时间：<span id="paste-text-to-file-reset-time">...</span>
-      </div>
-      <div id="memory-section" style="margin-top: 10px; display: none">
-        <div style="margin-top: 10px; margin-bottom: 2px;">
-          <strong>模型记忆</strong>
-        </div>
+      ${quotaSections
+        .map(
+          ([id, title]) => `
+      <div id="${id}-section" class="checker-next-section" style="display: none">
+        <div class="checker-next-section checker-next-title"><strong>${title}</strong></div>
+        剩余次数：<span id="${id}-usage">...</span><br>
+        重置时间：<span id="${id}-reset-time">...</span>
+      </div>`,
+        )
+        .join("")}
+      <div id="memory-section" class="checker-next-section" style="display: none">
+        <div class="checker-next-section checker-next-title"><strong>模型记忆</strong></div>
         记忆容量：<span id="memory-usage">...</span>
       </div>
-      <div id="codex-section" style="margin-top: 10px; display: none">
+      <div id="codex-section" class="checker-next-section" style="display: none">
         <div class="codex-section-title" style="margin-bottom: 8px;">
-          <strong>Codex</strong>
-          <span id="codex-tooltip" style="
-            cursor: pointer;
-            color: #fff;
-            font-size: 12px;
-            display: inline-block;
-            width: 14px;
-            height: 14px;
-            line-height: 14px;
-            text-align: center;
-            border-radius: 50%;
-            border: 1px solid #fff;
-            margin-left: 3px;
-          ">?</span>
+          <strong>Codex</strong>${renderHelp("codex-tooltip")}
         </div>
         <div id="codex-windows-container">${isChatgptMode ? '<a href="#settings/Usage">查看用量</a>' : "额度：..."}</div>
-        <div id="codex-credits-container" style="margin-top: 10px; display: none;">
-          <div style="margin-bottom: 2px;">
-            <strong>积分</strong>
-            <span id="codex-credits-tooltip" style="
-              cursor: pointer;
-              color: #fff;
-              font-size: 12px;
-              display: inline-block;
-              width: 14px;
-              height: 14px;
-              line-height: 14px;
-              text-align: center;
-              border-radius: 50%;
-              border: 1px solid #fff;
-              margin-left: 3px;
-            ">?</span>
+        <div id="codex-credits-container" class="checker-next-section" style="display: none;">
+          <div class="checker-next-title">
+            <strong>积分</strong>${renderHelp("codex-credits-tooltip")}
           </div>
           剩余积分：<span id="codex-credits-value">...</span>
         </div>
-        <div id="codex-reset-credits-container" style="margin-top: 10px; display: none;">
-          <div style="margin-bottom: 2px;">
-            <strong>重置机会</strong>
-          </div>
+        <div id="codex-reset-credits-container" class="checker-next-section" style="display: none;">
+          <div class="checker-next-title"><strong>重置机会</strong></div>
           可用次数：<span id="codex-reset-credits-count">...</span>
           <div id="codex-reset-credits-expirations" style="margin-top: 2px; white-space: pre-line;"></div>
           <a id="codex-reset-credits-link" href="${isCodexMode ? "/#settings/Usage" : "#settings/Usage"}" style="display: none; margin-top: 2px;">查看到期时间</a>
         </div>
       </div>
-      <div id="features-section" style="margin-top: 10px; display: none">
-        <div style="margin-top: 10px; margin-bottom: 2px;">
-          <strong>功能</strong>
-          <span id="features-tooltip" style="
-            cursor: pointer;
-            color: #fff;
-            font-size: 12px;
-            display: inline-block;
-            width: 14px;
-            height: 14px;
-            line-height: 14px;
-            text-align: center;
-            border-radius: 50%;
-            border: 1px solid #fff;
-            margin-left: 3px;
-          ">?</span>
+      <div id="features-section" class="checker-next-section" style="display: none">
+        <div class="checker-next-section checker-next-title">
+          <strong>功能</strong>${renderHelp("features-tooltip")}
         </div>
-        <div id="chatgpt-module-injection-container" style="display: flex; align-items: center; justify-content: space-between;">
-          <span>模块注入：<span id="chatgpt-injection-status" style="color: #bbbbbb;">检查中</span>
-          <span id="chatgpt-module-injection-tooltip" style="
-            cursor: pointer;
-            color: #fff;
-            font-size: 12px;
-            display: inline-block;
-            width: 14px;
-            height: 14px;
-            line-height: 14px;
-            text-align: center;
-            border-radius: 50%;
-            border: 1px solid #fff;
-            margin-left: 3px;
-          ">?</span></span>
-          <label style="position: relative; display: inline-block; width: 28px; height: 16px; cursor: pointer;">
-            <input type="checkbox" id="chatgpt-module-injection-toggle" style="opacity: 0; width: 0; height: 0;">
-            <span id="chatgpt-module-injection-slider" style="
-              position: absolute;
-              cursor: pointer;
-              top: 0;
-              left: 0;
-              right: 0;
-              bottom: 0;
-              background-color: #555;
-              transition: 0.3s;
-              border-radius: 16px;
-            "></span>
-            <span id="chatgpt-module-injection-slider-dot" style="
-              position: absolute;
-              content: '';
-              height: 10px;
-              width: 10px;
-              left: 3px;
-              bottom: 3px;
-              background-color: white;
-              transition: 0.3s;
-              border-radius: 50%;
-            "></span>
-          </label>
+        <div id="chatgpt-module-injection-container" class="checker-next-row">
+          <span>模块注入：<span id="chatgpt-injection-status" style="color: #bbbbbb;">检查中</span>${renderHelp("chatgpt-module-injection-tooltip")}</span>
+          ${renderSwitch("chatgpt-module-injection")}
         </div>
-        <div id="chatgpt-copy-button-container" style="display: flex; align-items: center; justify-content: space-between;">
-          <span>复制按钮
-          <span id="chatgpt-copy-button-tooltip" style="
-            cursor: pointer;
-            color: #fff;
-            font-size: 12px;
-            display: inline-block;
-            width: 14px;
-            height: 14px;
-            line-height: 14px;
-            text-align: center;
-            border-radius: 50%;
-            border: 1px solid #fff;
-            margin-left: 3px;
-          ">?</span></span>
-          <label style="position: relative; display: inline-block; width: 28px; height: 16px; cursor: pointer;">
-            <input type="checkbox" id="chatgpt-copy-button-toggle" style="opacity: 0; width: 0; height: 0;">
-            <span id="chatgpt-copy-button-slider" style="
-              position: absolute;
-              cursor: pointer;
-              top: 0;
-              left: 0;
-              right: 0;
-              bottom: 0;
-              background-color: #555;
-              transition: 0.3s;
-              border-radius: 16px;
-            "></span>
-            <span id="chatgpt-copy-button-slider-dot" style="
-              position: absolute;
-              content: '';
-              height: 10px;
-              width: 10px;
-              left: 3px;
-              bottom: 3px;
-              background-color: white;
-              transition: 0.3s;
-              border-radius: 50%;
-            "></span>
-          </label>
-        </div>
-        <div id="chatgpt-copy-raw-container" style="display: flex; align-items: center; justify-content: space-between;">
-          <span>- 复制原始格式
-          <span id="chatgpt-copy-raw-tooltip" style="
-            cursor: pointer;
-            font-size: 12px;
-            display: inline-block;
-            width: 14px;
-            height: 14px;
-            text-align: center;
-            line-height: 14px;
-            border: 1px solid #fff;
-            border-radius: 50%;
-            margin-left: 3px;
-          ">?</span></span>
-          <label style="position: relative; display: inline-block; width: 28px; height: 16px;">
-            <input type="checkbox" id="chatgpt-copy-raw-toggle" style="opacity: 0; width: 0; height: 0;">
-            <span id="chatgpt-copy-raw-slider" style="
-              position: absolute;
-              cursor: pointer;
-              top: 0;
-              left: 0;
-              right: 0;
-              bottom: 0;
-              background-color: #555;
-              transition: 0.3s;
-              border-radius: 16px;
-            "></span>
-            <span id="chatgpt-copy-raw-slider-dot" style="
-              position: absolute;
-              content: '';
-              height: 10px;
-              width: 10px;
-              left: 3px;
-              bottom: 3px;
-              background-color: white;
-              transition: 0.3s;
-              border-radius: 50%;
-            "></span>
-          </label>
-        </div>
-        <div id="chatgpt-copy-details-container" style="display: flex; align-items: center; justify-content: space-between;">
-          <span>- 复制思考内容
-          <span id="chatgpt-copy-details-tooltip" style="
-            cursor: pointer;
-            color: #fff;
-            font-size: 12px;
-            display: inline-block;
-            width: 14px;
-            height: 14px;
-            line-height: 14px;
-            text-align: center;
-            border-radius: 50%;
-            border: 1px solid #fff;
-            margin-left: 3px;
-          ">?</span></span>
-          <label style="position: relative; display: inline-block; width: 28px; height: 16px; cursor: pointer;">
-            <input type="checkbox" id="chatgpt-copy-details-toggle" style="opacity: 0; width: 0; height: 0;">
-            <span id="chatgpt-copy-details-slider" style="
-              position: absolute;
-              cursor: pointer;
-              top: 0;
-              left: 0;
-              right: 0;
-              bottom: 0;
-              background-color: #555;
-              transition: 0.3s;
-              border-radius: 16px;
-            "></span>
-            <span id="chatgpt-copy-details-slider-dot" style="
-              position: absolute;
-              content: '';
-              height: 10px;
-              width: 10px;
-              left: 3px;
-              bottom: 3px;
-              background-color: white;
-              transition: 0.3s;
-              border-radius: 50%;
-            "></span>
-          </label>
-        </div>
-        <div id="chatgpt-paste-mode-container" style="display: flex; align-items: center; justify-content: space-between;">
-          <label for="chatgpt-paste-mode-select">粘贴输入
-          <span id="chatgpt-paste-mode-tooltip" style="
-            cursor: pointer;
-            color: #fff;
-            font-size: 12px;
-            display: inline-block;
-            width: 14px;
-            height: 14px;
-            line-height: 14px;
-            text-align: center;
-            border-radius: 50%;
-            border: 1px solid #fff;
-            margin-left: 3px;
-          ">?</span></label>
-          <select id="chatgpt-paste-mode-select" style="
-            background-color: #333;
-            color: #fff;
-            border: 0px;
-            border-radius: 4px;
-            padding: 4px 8px 4px 8px;
-            font-size: 11px;
-            cursor: pointer;
-            outline: none;
-            line-height: 1em;
-            box-sizing: border-box;
-          ">
+        ${copyToggles.map(renderToggleRow).join("")}
+        <div id="chatgpt-paste-mode-container" class="checker-next-row">
+          <label for="chatgpt-paste-mode-select">粘贴输入${renderHelp("chatgpt-paste-mode-tooltip")}</label>
+          <select id="chatgpt-paste-mode-select" class="checker-next-select">
             ${Object.entries(CHATGPT_PASTE_MODES)
               .map(([value, label]) => `<option value="${value}">${label}</option>`)
               .join("")}
           </select>
         </div>
-        <div id="chatgpt-auto-collapse-container" style="display: flex; align-items: center; justify-content: space-between;">
-          <span>收起分析
-          <span id="chatgpt-auto-collapse-tooltip" style="
-            cursor: pointer;
-            color: #fff;
-            font-size: 12px;
-            display: inline-block;
-            width: 14px;
-            height: 14px;
-            line-height: 14px;
-            text-align: center;
-            border-radius: 50%;
-            border: 1px solid #fff;
-            margin-left: 3px;
-          ">?</span></span>
-          <label style="position: relative; display: inline-block; width: 28px; height: 16px; cursor: pointer;">
-            <input type="checkbox" id="chatgpt-auto-collapse-toggle" style="opacity: 0; width: 0; height: 0;">
-            <span id="chatgpt-auto-collapse-slider" style="
-              position: absolute;
-              cursor: pointer;
-              top: 0;
-              left: 0;
-              right: 0;
-              bottom: 0;
-              background-color: #555;
-              transition: 0.3s;
-              border-radius: 16px;
-            "></span>
-            <span id="chatgpt-auto-collapse-slider-dot" style="
-              position: absolute;
-              content: '';
-              height: 10px;
-              width: 10px;
-              left: 3px;
-              bottom: 3px;
-              background-color: white;
-              transition: 0.3s;
-              border-radius: 50%;
-            "></span>
-          </label>
-        </div>
-        <div id="chatgpt-approval-container" style="display: flex; align-items: center; justify-content: space-between;">
-          <span>自动批准工具
-          <span id="chatgpt-approval-tooltip" style="
-            cursor: pointer;
-            color: #fff;
-            font-size: 12px;
-            display: inline-block;
-            width: 14px;
-            height: 14px;
-            line-height: 14px;
-            text-align: center;
-            border-radius: 50%;
-            border: 1px solid #fff;
-            margin-left: 3px;
-          ">?</span></span>
-          <label style="position: relative; display: inline-block; width: 28px; height: 16px; cursor: pointer;">
-            <input type="checkbox" id="chatgpt-approval-toggle" style="opacity: 0; width: 0; height: 0;">
-            <span id="chatgpt-approval-slider" style="
-              position: absolute;
-              cursor: pointer;
-              top: 0;
-              left: 0;
-              right: 0;
-              bottom: 0;
-              background-color: #555;
-              transition: 0.3s;
-              border-radius: 16px;
-            "></span>
-            <span id="chatgpt-approval-slider-dot" style="
-              position: absolute;
-              content: '';
-              height: 10px;
-              width: 10px;
-              left: 3px;
-              bottom: 3px;
-              background-color: white;
-              transition: 0.3s;
-              border-radius: 50%;
-            "></span>
-          </label>
-        </div>
-        <div id="chatgpt-message-info-container" style="display: flex; align-items: center; justify-content: space-between;">
-          <span>显示消息时间
-          <span id="chatgpt-message-info-tooltip" style="
-            cursor: pointer;
-            color: #fff;
-            font-size: 12px;
-            display: inline-block;
-            width: 14px;
-            height: 14px;
-            line-height: 14px;
-            text-align: center;
-            border-radius: 50%;
-            border: 1px solid #fff;
-            margin-left: 3px;
-          ">?</span></span>
-          <label style="position: relative; display: inline-block; width: 28px; height: 16px; cursor: pointer;">
-            <input type="checkbox" id="chatgpt-message-info-toggle" style="opacity: 0; width: 0; height: 0;">
-            <span id="chatgpt-message-info-slider" style="
-              position: absolute;
-              cursor: pointer;
-              top: 0;
-              left: 0;
-              right: 0;
-              bottom: 0;
-              background-color: #555;
-              transition: 0.3s;
-              border-radius: 16px;
-            "></span>
-            <span id="chatgpt-message-info-slider-dot" style="
-              position: absolute;
-              content: '';
-              height: 10px;
-              width: 10px;
-              left: 3px;
-              bottom: 3px;
-              background-color: white;
-              transition: 0.3s;
-              border-radius: 50%;
-            "></span>
-          </label>
-        </div>
-        <div id="chatgpt-early-actions-container" style="display: flex; align-items: center; justify-content: space-between;">
-          <span>提前显示操作栏
-          <span id="chatgpt-early-actions-tooltip" style="
-            cursor: pointer;
-            color: #fff;
-            font-size: 12px;
-            display: inline-block;
-            width: 14px;
-            height: 14px;
-            line-height: 14px;
-            text-align: center;
-            border-radius: 50%;
-            border: 1px solid #fff;
-            margin-left: 3px;
-          ">?</span></span>
-          <label style="position: relative; display: inline-block; width: 28px; height: 16px; cursor: pointer;">
-            <input type="checkbox" id="chatgpt-early-actions-toggle" style="opacity: 0; width: 0; height: 0;">
-            <span id="chatgpt-early-actions-slider" style="
-              position: absolute;
-              cursor: pointer;
-              top: 0;
-              left: 0;
-              right: 0;
-              bottom: 0;
-              background-color: #555;
-              transition: 0.3s;
-              border-radius: 16px;
-            "></span>
-            <span id="chatgpt-early-actions-slider-dot" style="
-              position: absolute;
-              content: '';
-              height: 10px;
-              width: 10px;
-              left: 3px;
-              bottom: 3px;
-              background-color: white;
-              transition: 0.3s;
-              border-radius: 50%;
-            "></span>
-          </label>
-        </div>
-        <div id="chatgpt-new-tab-container" style="display: flex; align-items: center; justify-content: space-between;">
-          <span>中键打开链接
-          <span id="chatgpt-new-tab-tooltip" style="
-            cursor: pointer;
-            color: #fff;
-            font-size: 12px;
-            display: inline-block;
-            width: 14px;
-            height: 14px;
-            line-height: 14px;
-            text-align: center;
-            border-radius: 50%;
-            border: 1px solid #fff;
-            margin-left: 3px;
-          ">?</span></span>
-          <label style="position: relative; display: inline-block; width: 28px; height: 16px; cursor: pointer;">
-            <input type="checkbox" id="chatgpt-new-tab-toggle" style="opacity: 0; width: 0; height: 0;">
-            <span id="chatgpt-new-tab-slider" style="
-              position: absolute;
-              cursor: pointer;
-              top: 0;
-              left: 0;
-              right: 0;
-              bottom: 0;
-              background-color: #555;
-              transition: 0.3s;
-              border-radius: 16px;
-            "></span>
-            <span id="chatgpt-new-tab-slider-dot" style="
-              position: absolute;
-              content: '';
-              height: 10px;
-              width: 10px;
-              left: 3px;
-              bottom: 3px;
-              background-color: white;
-              transition: 0.3s;
-              border-radius: 50%;
-            "></span>
-          </label>
-        </div>
-        <div id="chatgpt-selection-popover-container" style="display: flex; align-items: center; justify-content: space-between;">
-          <span>禁用划词悬浮窗
-          <span id="chatgpt-selection-popover-tooltip" style="
-            cursor: pointer;
-            color: #fff;
-            font-size: 12px;
-            display: inline-block;
-            width: 14px;
-            height: 14px;
-            line-height: 14px;
-            text-align: center;
-            border-radius: 50%;
-            border: 1px solid #fff;
-            margin-left: 3px;
-          ">?</span></span>
-          <label style="position: relative; display: inline-block; width: 28px; height: 16px; cursor: pointer;">
-            <input type="checkbox" id="chatgpt-selection-popover-toggle" style="opacity: 0; width: 0; height: 0;">
-            <span id="chatgpt-selection-popover-slider" style="
-              position: absolute;
-              cursor: pointer;
-              top: 0;
-              left: 0;
-              right: 0;
-              bottom: 0;
-              background-color: #555;
-              transition: 0.3s;
-              border-radius: 16px;
-            "></span>
-            <span id="chatgpt-selection-popover-slider-dot" style="
-              position: absolute;
-              content: '';
-              height: 10px;
-              width: 10px;
-              left: 3px;
-              bottom: 3px;
-              background-color: white;
-              transition: 0.3s;
-              border-radius: 50%;
-            "></span>
-          </label>
-        </div>
-        <div id="chatgpt-fake-plan-container" style="display: flex; align-items: center; justify-content: space-between;">
+        ${extraToggles.map(renderToggleRow).join("")}
+        <div id="chatgpt-fake-plan-container" class="checker-next-row">
           <span>假装
-          <select id="chatgpt-fake-plan-select" style="
-            background-color: #333;
-            color: #fff;
-            border: 0px;
-            border-radius: 4px;
-            padding: 4px 8px 4px 8px;
-            font-size: 11px;
-            cursor: pointer;
-            outline: none;
-            line-height: 1em;
-            width: 140px;
-            box-sizing: border-box;
-          ">
+          <select id="chatgpt-fake-plan-select" class="checker-next-select" style="width: 140px;">
             <option value="" disabled>读取中…</option>
-          </select>
-          <span id="chatgpt-fake-plan-tooltip" style="
-            cursor: pointer;
-            color: #fff;
-            font-size: 12px;
-            display: inline-block;
-            width: 14px;
-            height: 14px;
-            line-height: 14px;
-            text-align: center;
-            border-radius: 50%;
-            border: 1px solid #fff;
-            margin-left: 3px;
-            margin-right: 2px;
-          ">?</span></span>
-          <label style="position: relative; display: inline-block; width: 28px; height: 16px; cursor: pointer;">
-            <input type="checkbox" id="chatgpt-fake-plan-toggle" style="opacity: 0; width: 0; height: 0;">
-            <span id="chatgpt-fake-plan-slider" style="
-              position: absolute;
-              cursor: pointer;
-              top: 0;
-              left: 0;
-              right: 0;
-              bottom: 0;
-              background-color: #555;
-              transition: 0.3s;
-              border-radius: 16px;
-            "></span>
-            <span id="chatgpt-fake-plan-slider-dot" style="
-              position: absolute;
-              content: '';
-              height: 10px;
-              width: 10px;
-              left: 3px;
-              bottom: 3px;
-              background-color: white;
-              transition: 0.3s;
-              border-radius: 50%;
-            "></span>
-          </label>
+          </select>${renderHelp("chatgpt-fake-plan-tooltip", "margin-right: 2px;")}</span>
+          ${renderSwitch("chatgpt-fake-plan")}
         </div>
       </div>
-      <div style="
-        margin-top: 12px;
-        padding-top: 8px;
-        border-top: 0.5px solid rgba(255, 255, 255, 0.15);
-        font-size: 10px;
-        color: rgba(255, 255, 255, 0.5);
-        text-align: center;
-        letter-spacing: 0.3px;
-      ">
-        <a href="https://github.com/zetaloop/chatgpt-checker-next" target="_blank" style="color: inherit; text-decoration: none;">ChatGPT Checker Next</a>${scriptVersion ? ` <a href="https://github.com/zetaloop/chatgpt-checker-next/raw/refs/heads/main/chatgpt-checker-next.user.js" target="_blank" style="color: inherit; text-decoration: none;">v${scriptVersion}</a>` : ""}
+      <div class="checker-next-footer">
+        <a href="https://github.com/zetaloop/chatgpt-checker-next" target="_blank">ChatGPT Checker Next</a>${scriptVersion ? ` <a href="https://github.com/zetaloop/chatgpt-checker-next/raw/refs/heads/main/chatgpt-checker-next.user.js" target="_blank">v${scriptVersion}</a>` : ""}
       </div>`;
     displayBox.appendChild(contentWrapper);
     document.body.appendChild(displayBox);
@@ -4493,44 +4145,45 @@
     });
     resizeObserver.observe(contentWrapper);
 
-    // 如果之前弹窗正在显示，直接恢复显示状态（跳过动画）
     if (isDisplayBoxVisible) {
       displayBox.style.transition = "none";
       displayBox.style.height = `${contentWrapper.offsetHeight}px`;
       displayBox.style.opacity = "1";
       displayBox.style.transform = "translateY(-50%) translateX(0) scale(1)";
       displayBox.style.pointerEvents = "auto";
-      displayBox.offsetHeight; // 强制重绘
+      void displayBox.offsetHeight;
       displayBox.style.transition =
         "height 0.2s ease, opacity 0.06s ease-out, transform 0.06s ease-out";
       displayBoxInitialized = true;
     }
 
-    // 创建收缩状态的指示器
     const collapsedIndicator = document.createElement("div");
-    collapsedIndicator.style.position = "fixed";
-    collapsedIndicator.style.top = "50%";
-    collapsedIndicator.style.right = "28px";
-    collapsedIndicator.style.transform = "translateY(-50%)";
-    collapsedIndicator.style.width = "32px";
-    collapsedIndicator.style.height = "32px";
-    collapsedIndicator.style.backgroundColor = "transparent";
-    collapsedIndicator.style.borderRadius = "50%";
-    collapsedIndicator.style.cursor = "pointer";
-    collapsedIndicator.style.zIndex = "10000";
-    collapsedIndicator.style.padding = "4px";
-    collapsedIndicator.style.display = "flex";
-    collapsedIndicator.style.alignItems = "center";
-    collapsedIndicator.style.justifyContent = "center";
-    collapsedIndicator.style.transition = "all 0.3s ease";
+    collapsedIndicator.id = "checker-next-collapsed-indicator";
+    Object.assign(collapsedIndicator.style, {
+      position: "fixed",
+      top: "50%",
+      right: "28px",
+      transform: "translateY(-50%)",
+      width: "32px",
+      height: "32px",
+      backgroundColor: "transparent",
+      borderRadius: "50%",
+      cursor: "pointer",
+      zIndex: "10000",
+      padding: "4px",
+      display: "flex",
+      alignItems: "center",
+      justifyContent: "center",
+      transition: "all 0.3s ease",
+      opacity: isDisplayBoxVisible ? "0" : "1",
+    });
 
-    // 使用SVG作为指示器
     collapsedIndicator.innerHTML = `
       <svg id="status-icon" width="32" height="32" viewBox="0 0 64 64" style="transition: all 0.3s ease;">
         <defs>
           <linearGradient id="gradient" x1="0%" y1="0%" x2="100%" y2="100%">
-            <stop offset="0%" style="stop-color:#888;stop-opacity:1" />
-            <stop offset="100%" style="stop-color:#666;stop-opacity:1" />
+            <stop offset="0%" style="stop-color:${iconPrimaryColor};stop-opacity:1" />
+            <stop offset="100%" style="stop-color:${iconSecondaryColor};stop-opacity:1" />
           </linearGradient>
           <filter id="glow">
             <feGaussianBlur stdDeviation="2" result="coloredBlur"/>
@@ -4543,44 +4196,47 @@
         <g id="icon-group" filter="url(#glow)">
           <circle cx="32" cy="32" r="28" fill="url(#gradient)" stroke="#fff" stroke-width="2"/>
           <circle cx="32" cy="32" r="20" fill="none" stroke="#fff" stroke-width="2" stroke-dasharray="100">
-            <animateTransform
-              attributeName="transform"
-              attributeType="XML"
-              type="rotate"
-              from="0 32 32"
-              to="360 32 32"
-              dur="8s"
-              repeatCount="indefinite"/>
+            <animateTransform attributeName="transform" attributeType="XML" type="rotate" from="0 32 32" to="360 32 32" dur="8s" repeatCount="indefinite"/>
           </circle>
           <circle cx="32" cy="32" r="12" fill="none" stroke="#fff" stroke-width="2">
-            <animate
-              attributeName="r"
-              values="12;14;12"
-              dur="2s"
-              repeatCount="indefinite"/>
+            <animate attributeName="r" values="12;14;12" dur="2s" repeatCount="indefinite"/>
           </circle>
           <circle id="center-dot" cx="32" cy="32" r="4" fill="#fff">
-            <animate
-              attributeName="r"
-              values="4;6;4"
-              dur="2s"
-              repeatCount="indefinite"/>
+            <animate attributeName="r" values="4;6;4" dur="2s" repeatCount="indefinite"/>
           </circle>
         </g>
       </svg>`;
     document.body.appendChild(collapsedIndicator);
 
-    // 辅助函数
-    function isPointInRect(x, y, rect) {
-      return x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
-    }
+    const tooltipBox = document.createElement("div");
+    tooltipBox.id = "checker-next-tooltip-box";
+    Object.assign(tooltipBox.style, {
+      position: "fixed",
+      backgroundColor: "rgba(0, 0, 0, 0.8)",
+      color: "#fff",
+      padding: "8px 12px",
+      borderRadius: "5px",
+      fontSize: "12px",
+      zIndex: "10001",
+      width: "240px",
+      lineHeight: "1.4",
+      whiteSpace: "pre-line",
+      pointerEvents: "none",
+    });
+    document.body.appendChild(tooltipBox);
+
+    const hideTooltip = () => {
+      activeTooltipTrigger = null;
+      tooltipBox.textContent = "";
+    };
+
+    const isPointInRect = (x, y, rect) =>
+      x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
 
     function showDisplayBox() {
-      // 打开时先禁用高度动画，设置正确高度
       displayBox.style.transition = "none";
       displayBox.style.height = `${contentWrapper.offsetHeight}px`;
-      // 强制重绘后启用所有动画
-      displayBox.offsetHeight;
+      void displayBox.offsetHeight;
       displayBox.style.transition =
         "height 0.2s ease, opacity 0.06s ease-out, transform 0.06s ease-out";
       displayBox.style.opacity = "1";
@@ -4593,6 +4249,7 @@
     }
 
     function hideDisplayBox() {
+      hideTooltip();
       displayBox.style.opacity = "0";
       displayBox.style.transform = "translateY(-50%) translateX(2px) scale(0.98)";
       displayBox.style.pointerEvents = "none";
@@ -4601,42 +4258,37 @@
       collapsedIndicator.style.opacity = "1";
     }
 
-    // 在 window 级别监听 mousemove，仅在鼠标移动时检测
-    // 使用捕获阶段，确保即使其他层阻止冒泡也能收到事件
-    window.addEventListener(
-      "mousemove",
-      function (e) {
-        const indicatorRect = collapsedIndicator.getBoundingClientRect();
-        const displayBoxRect = displayBox.getBoundingClientRect();
+    panelHoverCheck = (event) => {
+      const overIndicator = isPointInRect(
+        event.clientX,
+        event.clientY,
+        collapsedIndicator.getBoundingClientRect(),
+      );
+      const overDisplayBox = isPointInRect(
+        event.clientX,
+        event.clientY,
+        displayBox.getBoundingClientRect(),
+      );
 
-        const overIndicator = isPointInRect(e.clientX, e.clientY, indicatorRect);
-        const overDisplayBox = isPointInRect(e.clientX, e.clientY, displayBoxRect);
-
-        if (overIndicator && !isDisplayBoxVisible) {
-          showDisplayBox();
-        } else if (
-          !overIndicator &&
-          !overDisplayBox &&
-          isDisplayBoxVisible &&
-          !(
-            document.activeElement instanceof HTMLSelectElement &&
-            displayBox.contains(document.activeElement)
-          )
-        ) {
-          hideDisplayBox();
-        }
-      },
-      true,
-    );
-
-    // 保留原有事件作为备用
-    collapsedIndicator.addEventListener("mouseenter", function () {
-      if (!isDisplayBoxVisible) {
+      if (overIndicator && !isDisplayBoxVisible) {
         showDisplayBox();
+      } else if (
+        !overIndicator &&
+        !overDisplayBox &&
+        isDisplayBoxVisible &&
+        !(
+          document.activeElement instanceof HTMLSelectElement &&
+          displayBox.contains(document.activeElement)
+        )
+      ) {
+        hideDisplayBox();
       }
-    });
+    };
 
-    displayBox.addEventListener("mouseleave", function () {
+    collapsedIndicator.addEventListener("mouseenter", () => {
+      if (!isDisplayBoxVisible) showDisplayBox();
+    });
+    displayBox.addEventListener("mouseleave", () => {
       if (
         !(document.activeElement instanceof HTMLSelectElement) ||
         !displayBox.contains(document.activeElement)
@@ -4644,14 +4296,35 @@
         hideDisplayBox();
       }
     });
-    displayBox.addEventListener("change", function (event) {
-      if (event.target instanceof HTMLSelectElement) {
-        event.target.blur();
+    displayBox.addEventListener("mouseover", (event) => {
+      const trigger =
+        event.target instanceof Element ? event.target.closest("[data-tooltip]") : null;
+      if (!trigger || !displayBox.contains(trigger) || activeTooltipTrigger === trigger) return;
+      activeTooltipTrigger = trigger;
+      tooltipBox.textContent = trigger.dataset.tooltip;
+      const tooltipWidth = 240;
+      const left =
+        event.clientX - tooltipWidth - 10 < 10
+          ? event.clientX + 20
+          : event.clientX - tooltipWidth - 10;
+      tooltipBox.style.left = `${left}px`;
+      tooltipBox.style.top = `${event.clientY - 40}px`;
+    });
+    displayBox.addEventListener("mouseout", (event) => {
+      if (
+        activeTooltipTrigger &&
+        (!(event.relatedTarget instanceof Node) ||
+          !activeTooltipTrigger.contains(event.relatedTarget))
+      ) {
+        hideTooltip();
       }
+    });
+    displayBox.addEventListener("change", (event) => {
+      if (event.target instanceof HTMLSelectElement) event.target.blur();
     });
     displayBox.addEventListener(
       "wheel",
-      function (event) {
+      (event) => {
         if (displayBox.scrollHeight <= displayBox.clientHeight) return;
         displayBox.scrollTop += event.deltaY;
         event.preventDefault();
@@ -4660,171 +4333,32 @@
       { passive: false },
     );
 
-    function createTooltip(id, text) {
-      const element = document.createElement("div");
-      element.id = id;
-      element.innerText = text;
-      Object.assign(element.style, {
-        position: "fixed",
-        backgroundColor: "rgba(0, 0, 0, 0.8)",
-        color: "#fff",
-        padding: "8px 12px",
-        borderRadius: "5px",
-        fontSize: "12px",
-        visibility: "hidden",
-        zIndex: "10001",
-        width: "240px",
-        lineHeight: "1.4",
-        pointerEvents: "none",
-      });
-      document.body.appendChild(element);
-      return element;
+    const staticTooltips = {
+      "difficulty-tooltip":
+        "这个数值越大，相当于 ChatGPT 认为你的 IP 风险越低。点击数值切换十六进制与十进制。",
+      "codex-tooltip":
+        "首次使用后开始计时，通用额度用于 Codex、Work 等，ChatPass 额度用于授权其他应用使用。",
+      "codex-credits-tooltip": "单独购买的积分，可用于 Codex 任务。",
+      "features-tooltip": "刷新页面生效。",
+      "chatgpt-runtime-model-tooltip": "乱改会触发风控。",
+      "chatgpt-paste-mode-tooltip":
+        "文本优先：超出模型长度才转为附件。\n仅文本：无论如何都粘贴为文本。\n仅附件：粘贴文本都转附件上传。\n原版：按字数自动决定转为附件。",
+      "chatgpt-fake-plan-tooltip": "可能导致功能异常，不影响模型列表。",
+    };
+    for (const [id, text] of Object.entries(staticTooltips)) {
+      setHelpTooltipText(document.getElementById(id), text);
+    }
+    for (const item of allToggles) {
+      setHelpTooltipText(document.getElementById(`${item.id}-tooltip`), item.tooltip);
     }
 
-    const tooltip = createTooltip(
-      "tooltip",
-      "这个数值越大，相当于 ChatGPT 认为你的 IP 风险越低。点击数值切换十六进制与十进制。",
-    );
-
-    // 创建 Codex 提示框
-    const codexTooltipBox = createTooltip(
-      "codex-tooltip-box",
-      "首次使用后开始计时，通用额度用于 Codex、Work 等，ChatPass 额度用于授权其他应用使用。",
-    );
-
-    // 创建积分提示框
-    const creditsTooltipBox = createTooltip(
-      "credits-tooltip-box",
-      "单独购买的积分，可用于 Codex 任务。",
-    );
-
-    // 创建功能提示框
-    const featuresTooltipBox = createTooltip("features-tooltip-box", "刷新页面生效。");
-
-    const chatgptRuntimeModelTooltipBox = createTooltip(
-      "chatgpt-runtime-model-tooltip-box",
-      "乱改会触发风控。",
-    );
-
-    const chatgptModuleInjectionTooltipBox = createTooltip(
-      "chatgpt-module-injection-tooltip-box",
-      "正在检查 ChatGPT 模块补丁。",
-    );
-    chatgptModuleInjectionTooltipBox.style.whiteSpace = "pre-line";
-
-    const chatgptCopyButtonTooltipBox = createTooltip(
-      "chatgpt-copy-button-tooltip-box",
-      "在右上角显示复制全文按钮。",
-    );
-
-    const chatgptCopyRawTooltipBox = createTooltip(
-      "chatgpt-copy-raw-tooltip-box",
-      "复制呈现 <Link>、<Cite> 等标签的原始格式。",
-    );
-
-    const chatgptCopyDetailsTooltipBox = createTooltip(
-      "chatgpt-copy-details-tooltip-box",
-      "复制时包含思考与工具调用内容。",
-    );
-
-    const chatgptMessageInfoTooltipBox = createTooltip(
-      "chatgpt-message-info-tooltip-box",
-      "在消息末尾显示时间与模型信息。",
-    );
-
-    const chatgptEarlyActionsTooltipBox = createTooltip(
-      "chatgpt-early-actions-tooltip-box",
-      "思考中提前显示消息底部的操作栏。",
-    );
-    const chatgptPasteModeTooltipBox = createTooltip(
-      "chatgpt-paste-mode-tooltip-box",
-      "文本优先：超出模型长度才转为附件。\n仅文本：无论如何都粘贴为文本。\n仅附件：粘贴文本都转附件上传。\n原版：按字数自动决定转为附件。",
-    );
-
-    const chatgptApprovalTooltipBox = createTooltip(
-      "chatgpt-approval-tooltip-box",
-      "自动为每次工具请求选择允许。",
-    );
-
-    const chatgptAutoCollapseTooltipBox = createTooltip(
-      "chatgpt-auto-collapse-tooltip-box",
-      "折叠分析代码块。",
-    );
-
-    const chatgptNewTabTooltipBox = createTooltip(
-      "chatgpt-new-tab-tooltip-box",
-      "让侧栏和菜单支持中键和Ctrl单击。",
-    );
-
-    const chatgptSelectionPopoverTooltipBox = createTooltip(
-      "chatgpt-selection-popover-tooltip-box",
-      "隐藏划词和编辑时的悬浮菜单。",
-    );
-
-    // 创建假装会员提示框
-    const chatgptFakePlanTooltipBox = createTooltip(
-      "chatgpt-fake-plan-tooltip-box",
-      "可能导致功能异常，不影响模型列表。",
-    );
-
-    function bindTooltipEvents(triggerId, tooltipElement) {
-      const trigger = document.getElementById(triggerId);
-      if (!trigger || !tooltipElement) return;
-      trigger.addEventListener("mouseenter", function (event) {
-        tooltipElement.style.visibility = "visible";
-
-        const tooltipWidth = 240;
-        const mouseX = event.clientX;
-        const mouseY = event.clientY;
-
-        let leftPosition = mouseX - tooltipWidth - 10;
-        if (leftPosition < 10) {
-          leftPosition = mouseX + 20;
-        }
-
-        let topPosition = mouseY - 40;
-
-        tooltipElement.style.left = `${leftPosition}px`;
-        tooltipElement.style.top = `${topPosition}px`;
-      });
-
-      trigger.addEventListener("mouseleave", function () {
-        tooltipElement.style.visibility = "hidden";
-      });
-    }
-
-    function bindAllTooltips() {
-      bindTooltipEvents("difficulty-tooltip", tooltip);
-      bindTooltipEvents("codex-tooltip", codexTooltipBox);
-      bindTooltipEvents("codex-credits-tooltip", creditsTooltipBox);
-      bindTooltipEvents("chatgpt-fake-plan-tooltip", chatgptFakePlanTooltipBox);
-      bindTooltipEvents("features-tooltip", featuresTooltipBox);
-      bindTooltipEvents("chatgpt-runtime-model-tooltip", chatgptRuntimeModelTooltipBox);
-      bindTooltipEvents("chatgpt-module-injection-tooltip", chatgptModuleInjectionTooltipBox);
-      bindTooltipEvents("chatgpt-copy-button-tooltip", chatgptCopyButtonTooltipBox);
-      bindTooltipEvents("chatgpt-copy-raw-tooltip", chatgptCopyRawTooltipBox);
-      bindTooltipEvents("chatgpt-copy-details-tooltip", chatgptCopyDetailsTooltipBox);
-      bindTooltipEvents("chatgpt-message-info-tooltip", chatgptMessageInfoTooltipBox);
-      bindTooltipEvents("chatgpt-early-actions-tooltip", chatgptEarlyActionsTooltipBox);
-      bindTooltipEvents("chatgpt-paste-mode-tooltip", chatgptPasteModeTooltipBox);
-      bindTooltipEvents("chatgpt-approval-tooltip", chatgptApprovalTooltipBox);
-      bindTooltipEvents("chatgpt-auto-collapse-tooltip", chatgptAutoCollapseTooltipBox);
-      bindTooltipEvents("chatgpt-new-tab-tooltip", chatgptNewTabTooltipBox);
-      bindTooltipEvents("chatgpt-selection-popover-tooltip", chatgptSelectionPopoverTooltipBox);
-    }
-
-    function bindToggle(id, enabled, storageKey, setEnabled) {
+    function bindToggle({ id, enabled, key, set }) {
       const toggle = document.getElementById(`${id}-toggle`);
-      const slider = document.getElementById(`${id}-slider`);
-      const sliderDot = document.getElementById(`${id}-slider-dot`);
-      if (!toggle || !slider || !sliderDot) return;
-
-      toggle.checked = enabled;
-      updateToggleStyle(slider, sliderDot, enabled);
-      toggle.addEventListener("change", function () {
-        setEnabled(toggle.checked);
-        localStorage.setItem(storageKey, String(toggle.checked));
-        updateToggleStyle(slider, sliderDot, toggle.checked);
+      if (!(toggle instanceof HTMLInputElement)) return;
+      toggle.checked = enabled();
+      toggle.addEventListener("change", () => {
+        set(toggle.checked);
+        localStorage.setItem(key, String(toggle.checked));
         refreshChatgptModuleState();
       });
     }
@@ -4892,27 +4426,18 @@
     function bindChatgptFakePlanSelect() {
       const select = document.getElementById("chatgpt-fake-plan-select");
       const toggle = document.getElementById("chatgpt-fake-plan-toggle");
-      const slider = document.getElementById("chatgpt-fake-plan-slider");
-      const sliderDot = document.getElementById("chatgpt-fake-plan-slider-dot");
-      if (
-        !(select instanceof HTMLSelectElement) ||
-        !(toggle instanceof HTMLInputElement) ||
-        !(slider instanceof HTMLElement) ||
-        !(sliderDot instanceof HTMLElement)
-      ) {
-        return;
-      }
+      if (!(select instanceof HTMLSelectElement) || !(toggle instanceof HTMLInputElement)) return;
 
       updateChatgptFakePlanControls();
 
-      select.addEventListener("change", function () {
+      select.addEventListener("change", () => {
         if (!chatgptPlanTypes?.includes(select.value)) return;
         chatgptFakePlanValue = select.value;
         localStorage.setItem(CHATGPT_FAKE_PLAN_KEY, chatgptFakePlanValue);
         updateChatgptFakePlanControls();
         void updateChatgptFakePlan();
       });
-      toggle.addEventListener("change", function () {
+      toggle.addEventListener("change", () => {
         chatgptFakePlanEnabled = toggle.checked;
         localStorage.setItem(
           CHATGPT_FAKE_PLAN_ENABLED_KEY,
@@ -4925,94 +4450,26 @@
 
     if (isChatgptMode) {
       const pasteSelect = document.getElementById("chatgpt-paste-mode-select");
-      pasteSelect.value = chatgptPasteMode;
-      pasteSelect.addEventListener("change", () => {
-        if (!Object.hasOwn(CHATGPT_PASTE_MODES, pasteSelect.value)) return;
-        chatgptPasteMode = pasteSelect.value;
-        localStorage.setItem(CHATGPT_PASTE_MODE_KEY, chatgptPasteMode);
-        refreshChatgptModuleState();
-      });
+      if (pasteSelect instanceof HTMLSelectElement) {
+        pasteSelect.value = chatgptPasteMode;
+        pasteSelect.addEventListener("change", () => {
+          if (!Object.hasOwn(CHATGPT_PASTE_MODES, pasteSelect.value)) return;
+          chatgptPasteMode = pasteSelect.value;
+          localStorage.setItem(CHATGPT_PASTE_MODE_KEY, chatgptPasteMode);
+          refreshChatgptModuleState();
+        });
+      }
       const difficultyElement = document.getElementById("difficulty");
-      difficultyElement.addEventListener("click", () => {
+      difficultyElement?.addEventListener("click", () => {
         powRadix = powRadix === 10 ? 16 : 10;
         localStorage.setItem(CHATGPT_POW_RADIX_KEY, String(powRadix));
         difficultyElement.textContent = formatDifficulty(powDifficulty);
       });
-      bindToggle(
-        "chatgpt-module-injection",
-        chatgptModuleInjectionEnabled,
-        CHATGPT_MODULE_INJECTION_ENABLED_KEY,
-        (value) => {
-          chatgptModuleInjectionEnabled = value;
-        },
-      );
-      bindToggle(
-        "chatgpt-copy-button",
-        chatgptCopyButtonEnabled,
-        CHATGPT_COPY_BUTTON_ENABLED_KEY,
-        (value) => {
-          chatgptCopyButtonEnabled = value;
-          pageWindow.dispatchEvent(new pageWindow.Event(CHATGPT_COPY_EVENT));
-        },
-      );
-      bindToggle("chatgpt-copy-raw", chatgptCopyRawEnabled, CHATGPT_COPY_RAW_KEY, (value) => {
-        chatgptCopyRawEnabled = value;
-      });
-      bindToggle(
-        "chatgpt-copy-details",
-        chatgptCopyDetailsEnabled,
-        CHATGPT_COPY_DETAILS_KEY,
-        (value) => {
-          chatgptCopyDetailsEnabled = value;
-        },
-      );
-      bindToggle(
-        "chatgpt-message-info",
-        chatgptMessageInfoEnabled,
-        CHATGPT_MESSAGE_INFO_KEY,
-        (value) => {
-          chatgptMessageInfoEnabled = value;
-          pageWindow.dispatchEvent(new pageWindow.Event(CHATGPT_MESSAGE_INFO_EVENT));
-        },
-      );
-      bindToggle(
-        "chatgpt-early-actions",
-        chatgptEarlyActionsEnabled,
-        CHATGPT_EARLY_ACTIONS_KEY,
-        (value) => {
-          chatgptEarlyActionsEnabled = value;
-          pageWindow.dispatchEvent(new pageWindow.Event(CHATGPT_EARLY_ACTIONS_EVENT));
-        },
-      );
-      bindToggle("chatgpt-approval", chatgptApprovalEnabled, CHATGPT_APPROVAL_KEY, (value) => {
-        chatgptApprovalEnabled = value;
-        pageWindow.dispatchEvent(new pageWindow.Event(CHATGPT_APPROVAL_EVENT));
-      });
-      bindToggle(
-        "chatgpt-auto-collapse",
-        chatgptAutoCollapseEnabled,
-        CHATGPT_AUTO_COLLAPSE_KEY,
-        (value) => {
-          chatgptAutoCollapseEnabled = value;
-        },
-      );
-      bindToggle("chatgpt-new-tab", chatgptNewTabEnabled, CHATGPT_NEW_TAB_KEY, (value) => {
-        chatgptNewTabEnabled = value;
-        pageWindow.dispatchEvent(new pageWindow.Event(CHATGPT_NEW_TAB_EVENT));
-      });
-      bindToggle(
-        "chatgpt-selection-popover",
-        chatgptSelectionPopoverDisabled,
-        CHATGPT_SELECTION_POPOVER_DISABLED_KEY,
-        (value) => {
-          chatgptSelectionPopoverDisabled = value;
-          chatgptSelectionPopoverStyle.media = value ? "all" : "not all";
-        },
-      );
+      for (const item of allToggles) bindToggle(item);
       bindChatgptRuntimeModelControls();
       bindChatgptFakePlanSelect();
     }
-    bindAllTooltips();
+    if (powFetched) updateDifficultyIndicator(powDifficulty);
   }
 
   // 创建元素
@@ -5034,9 +4491,6 @@
   }
   startObserverWhenReady();
 
-  let powFetched = false;
-  let codexFetched = false;
-
   function formatDifficulty(difficulty) {
     return difficulty === "..." || powRadix === 16
       ? difficulty
@@ -5052,7 +4506,7 @@
 
     if (difficulty === "...") {
       setIconColors("#888", "#666");
-      difficultyLevel.innerText = "";
+      if (difficultyLevel) difficultyLevel.innerText = "";
       powFetched = false;
       const powSection = document.getElementById("pow-section");
       if (powSection && isCodexMode && codexFetched) powSection.style.display = "none";
@@ -5087,14 +4541,19 @@
     }
 
     setIconColors(color, secondaryColor);
-    difficultyLevel.innerHTML = `<span style="color: ${textColor}">${level}</span>`;
+    if (difficultyLevel) {
+      difficultyLevel.innerHTML = `<span style="color: ${textColor}">${level}</span>`;
+    }
     powFetched = true;
     const powSection = document.getElementById("pow-section");
     if (powSection) powSection.style.display = "block";
   }
 
   function setIconColors(primaryColor, secondaryColor) {
+    iconPrimaryColor = primaryColor;
+    iconSecondaryColor = secondaryColor;
     const gradient = document.querySelector("#gradient");
+    if (!gradient) return;
     gradient.innerHTML = `
       <stop offset="0%" style="stop-color:${primaryColor};stop-opacity:1" />
       <stop offset="100%" style="stop-color:${secondaryColor};stop-opacity:1" />
