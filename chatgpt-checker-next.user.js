@@ -33,15 +33,11 @@
   const CHATGPT_FAKE_PLAN_ENABLED_KEY = "checker-next-chatgpt-fake-plan-enabled";
   const CHATGPT_MODULE_INJECTION_ENABLED_KEY = "checker-next-chatgpt-module-injection-enabled";
   const CHATGPT_NEW_TAB_KEY = "checker-next-chatgpt-new-tab";
-  const CHATGPT_NEW_TAB_EVENT = "checker-next-new-tab";
   const CHATGPT_COPY_BUTTON_ENABLED_KEY = "checker-next-chatgpt-copy-button-enabled";
   const CHATGPT_COPY_DETAILS_KEY = "checker-next-chatgpt-copy-details";
   const CHATGPT_COPY_RAW_KEY = "checker-next-chatgpt-copy-raw";
-  const CHATGPT_COPY_EVENT = "checker-next-copy";
   const CHATGPT_MESSAGE_INFO_KEY = "checker-next-chatgpt-message-info";
-  const CHATGPT_MESSAGE_INFO_EVENT = "checker-next-message-info";
   const CHATGPT_EARLY_ACTIONS_KEY = "checker-next-chatgpt-early-actions";
-  const CHATGPT_EARLY_ACTIONS_EVENT = "checker-next-early-actions";
   const CHATGPT_PASTE_MODE_KEY = "checker-next-chatgpt-paste-mode";
   const CHATGPT_PASTE_MODES = {
     auto: "文本优先",
@@ -50,12 +46,8 @@
     native: "原版",
   };
   const CHATGPT_APPROVAL_KEY = "checker-next-chatgpt-approval";
-  const CHATGPT_APPROVAL_EVENT = "checker-next-approval";
   const CHATGPT_AUTO_COLLAPSE_KEY = "checker-next-chatgpt-auto-collapse";
   const CHATGPT_SELECTION_POPOVER_DISABLED_KEY = "checker-next-chatgpt-selection-popover-disabled";
-  const CHATGPT_RUNTIME_MODEL_STATE_EVENT = "checker-next-runtime-model-state";
-  const CHATGPT_RUNTIME_MODEL_REQUEST_EVENT = "checker-next-runtime-model-request";
-  const CHATGPT_RUNTIME_MODEL_SET_EVENT = "checker-next-runtime-model-set";
   const CHATGPT_RUNTIME_CUSTOM_VALUE = "__checker_next_custom__";
 
   function createSignal(initialValue) {
@@ -134,21 +126,6 @@
     });
   }
   const NOT_STARTED_BADGE = '<span style="color:#9ca3af"> (未开始)</span>';
-
-  function compileChatgptModule(source) {
-    const script = document.createElement("script");
-    script.nonce = document.querySelector("script[nonce]")?.nonce ?? "";
-    script.textContent = `"use strict";globalThis.__checkerNextModule=Object.values({${source}})[0];`;
-    try {
-      document.head.append(script);
-      const factory = pageWindow.__checkerNextModule;
-      if (typeof factory !== "function") throw new Error("页面未能执行模块补丁");
-      return factory;
-    } finally {
-      script.remove();
-      delete pageWindow.__checkerNextModule;
-    }
-  }
 
   function installChatgptModuleInjection() {
     chatgptModuleInjectionStarted = true;
@@ -253,28 +230,36 @@
             if (file) files.add(url(file));
           }
         }
+        const page = getChatgptPage(router?.state.location.pathname);
+        const items = getChatgptModuleItems(page);
+        const hasMissingEntry = entries.some(
+          (entry) =>
+            (entry.page === undefined || entry.page === page) &&
+            (!entry.use || entry.use(items, page)) &&
+            entry.id === undefined,
+        );
         const pending = ids.filter((id) => !routes.has(id));
         const loading = [...loads.keys()]
-          .filter((file) => files.has(file))
+          .filter((file) => files.has(file) || hasMissingEntry)
           .map((file) => new URL(file).pathname);
         const errors = [...loadErrors]
-          .filter(([file]) => files.has(file))
+          .filter(([file]) => files.has(file) || hasMissingEntry)
           .map(([file, error]) => `${file} 加载失败：${error}`);
         if (pending.length || loading.length) return { delivered: false, pending, loading, errors };
         const candidates = new Set(bootstrap);
-        // 入口清单首项是运行时，其余资源通过 C 登记模块。
         const runtimeUrl = url(manifest.entry.imports[0]);
         for (const file of files) {
           if (file === runtimeUrl) continue;
           for (const id of Object.keys(chunks.get(assetId(file)) ?? {})) candidates.add(id);
+        }
+        for (const modMap of chunks.values()) {
+          for (const id of Object.keys(modMap)) candidates.add(id);
         }
         for (const id of ids) {
           const modules = routes.get(id)?.__webpack_modules__;
           if (!modules) throw new Error(`原生路由模块结构未识别：${id}`);
           for (const key of Object.keys(modules)) candidates.add(key);
         }
-        const page = getChatgptPage(router?.state.location.pathname);
-        const items = getChatgptModuleItems(page);
         const refresh = [];
         for (const entry of entries) {
           if (entry.page !== undefined && entry.page !== page) continue;
@@ -318,14 +303,12 @@
         let controller = moduleControllers.get(id);
         if (!controller) {
           const factory = rawFactories.get(id);
-          const target = { id, source: factory.toString(), factory };
           const matched = entries.filter((entry) => entry.matches?.has(id));
           const applied = new Set();
           const pending = new Set();
           const exportEntries = [];
           const waiting = new Set();
           const advance = (executing = false) => {
-            let changed = false;
             for (const entry of pending) {
               const missing = entry.after?.find((dependency) => !dependency.ready);
               if (missing && !executing) continue;
@@ -334,21 +317,6 @@
               try {
                 if (entry.multi) throw new Error(`${entry.label}匹配到多个模块`);
                 if (missing) throw new Error(`${missing.label}尚未挂接`);
-                if (entry.transform) {
-                  const draft = {
-                    id,
-                    source: target.source,
-                    declarations: target.declarations,
-                  };
-                  entry.transform(draft);
-                  if (draft.source !== target.source) {
-                    target.source = draft.source;
-                    target.declarations = undefined;
-                    changed = true;
-                  } else {
-                    target.declarations = draft.declarations;
-                  }
-                }
                 if (entry.onExports) exportEntries.push(entry);
                 if (entry.eager) {
                   queueMicrotask(() => {
@@ -368,24 +336,11 @@
                 schedule();
               }
             }
-            if (changed) {
-              try {
-                target.factory = compileChatgptModule(target.source);
-              } catch (error) {
-                for (const entry of applied) {
-                  if (entry.transform && entry.ready) {
-                    entry.ready = false;
-                    entry.error = `${entry.label}挂接失败：${error}`;
-                  }
-                }
-                schedule();
-              }
-            }
             if (!pending.size) for (const dep of waiting) dep.consumers.delete(advance);
           };
           function intercepted(module, exports) {
             if (pending.size) advance(true);
-            const result = Reflect.apply(target.factory, this, [
+            const result = Reflect.apply(factory, this, [
               module,
               exports,
               configurableRequire,
@@ -406,7 +361,7 @@
             intercepted,
             sync() {
               for (const entry of matched) {
-                if (!(entry.transform || entry.onExports) || !isEntryEnabled(entry)) continue;
+                if (!entry.onExports || !isEntryEnabled(entry)) continue;
                 if (applied.has(entry) || pending.has(entry)) continue;
                 if (Object.hasOwn(require.c, id)) {
                   entry.needsRefresh = true;
@@ -440,7 +395,7 @@
           entry.matches.add(id);
           if (entry.id === undefined) entry.id = id;
           else if (entry.id !== id) entry.multi = true;
-          if (!entry.transform && !entry.onExports) {
+          if (!entry.onExports) {
             if (entry.multi) {
               entry.ready = false;
               entry.error = `${entry.label}挂接失败：Error: ${entry.label}匹配到多个模块`;
@@ -465,7 +420,7 @@
             entry.error = `${entry.label}挂接失败：Error: ${entry.label}匹配到多个模块`;
             continue;
           }
-          if (!entry.transform && !entry.onExports) {
+          if (!entry.onExports) {
             if (entry.id !== undefined) markReady(entry);
             continue;
           }
@@ -597,7 +552,6 @@
   }
 
   function createChatgptFeatureSystem(require, isEntryEnabled) {
-    const api = "globalThis.__checkerNextRuntimeModelBridge";
     const entries = [];
     const componentRules = [];
     let resolvedComponents = new WeakMap();
@@ -619,7 +573,6 @@
       homeScope: null,
       conversations: new Map(),
       headerExtensions: [],
-      renderAssistantInfo: null,
       assistantSlots: [],
       assistantActionsContext: null,
     };
@@ -699,62 +652,7 @@
       );
       return [id, key];
     };
-    const localNamespace = (source, moduleId, label) => {
-      const [, requireName] = source.match(/^[^(]+\([^,]+,[^,]+,([^)]*)\)\{/);
-      const [, namespace] = single(
-        [
-          ...source.matchAll(
-            new RegExp(
-              `([\\w$]+)=${RegExp.escape(requireName)}\\("${RegExp.escape(moduleId)}"\\)`,
-              "g",
-            ),
-          ),
-        ],
-        label,
-      );
-      return namespace;
-    };
-    const declarations = (target) => {
-      if (!target.declarations) {
-        const names = [
-          ...new Set(
-            [...target.source.matchAll(/\bfunction\s+([\w$]+)\(/g)].map((match) => match[1]),
-          ),
-        ];
-        const getters = names.length
-          ? compileChatgptModule(
-              target.source.replace(
-                "{",
-                `{return {${names.map((name) => `${JSON.stringify(name)}:()=>${name}`).join(",")}};`,
-              ),
-            )()
-          : {};
-        target.declarations = {};
-        for (const [name, get] of Object.entries(getters)) {
-          try {
-            const value = get();
-            if (typeof value === "function") target.declarations[name] = value;
-          } catch (error) {
-            if (error.name !== "ReferenceError") throw error;
-          }
-        }
-      }
-      return target.declarations;
-    };
-    const declared = (target, label, predicate) =>
-      single(
-        Object.entries(declarations(target)).filter(([, fn]) => predicate(fn.toString())),
-        label,
-      )[0];
-    const append = (target, addition) => {
-      target.source = `${target.source.slice(0, -1)};${addition}}`;
-      target.declarations = undefined;
-    };
-    const replace = (target, from, to) => {
-      if (!target.source.includes(from)) throw new Error("原生函数定义未匹配");
-      target.source = target.source.replace(from, () => to);
-      target.declarations = undefined;
-    };
+
 
     const registerEntry = (entry) => {
       for (const name of entry.provides ?? []) {
@@ -808,17 +706,7 @@
         },
         options,
       );
-    const patchSource = (label, predicate, transform, options = {}) =>
-      registerEntry({
-        label,
-        predicate,
-        transform,
-        onExports: options.onExports,
-        page: options.page,
-        use: options.use,
-        after: options.after,
-        provides: options.provides,
-      });
+
     const wrapComponent = (label, predicate, rules, options = {}) => {
       const pairs = typeof rules === "function" ? [[rules, options.wrap]] : rules;
       const entry = registerEntry({
@@ -887,13 +775,6 @@
           native.createElement(native.ErrorBoundary, null, native.createElement(Observer, props)),
         );
       };
-    const createStoreHook = (eventName, getSnapshot) => {
-      const subscribe = (listener) => {
-        pageWindow.addEventListener(eventName, listener);
-        return () => pageWindow.removeEventListener(eventName, listener);
-      };
-      return () => native.useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
-    };
     const useSignal = (signal) => () =>
       native.useSyncExternalStore(signal.subscribe, signal.get, signal.get);
 
@@ -961,7 +842,6 @@
         );
       },
     };
-    pageWindow.__checkerNextRuntimeModelBridge = bridge;
     runtimeBridge = bridge;
 
     const isUserMessageComponent = (source) =>
@@ -974,9 +854,6 @@
       source.includes("imageItems:");
     const messageModule = (source) =>
       source.includes("getCopyHtml") && source.includes("sourcesAction:");
-    const findUserMessage = (messages) => declared(messages, "消息组件", isUserMessageComponent);
-    const findMessageActions = (messages) =>
-      declared(messages, "消息操作栏", isMessageActionsComponent);
     const usesFormattedCopy = (items, page) =>
       page === "chat" && !items.raw && (items.copy || items.details);
 
@@ -5059,7 +4936,7 @@
 
   function formatAbsoluteTime(timestamp) {
     if (timestamp == null) return "";
-    const parts = pageWindow.__checkerNextRuntimeModelBridge?.formatDateToParts(timestamp, {
+    const parts = runtimeBridge?.formatDateToParts(timestamp, {
       year: "numeric",
       month: "numeric",
       day: "numeric",
