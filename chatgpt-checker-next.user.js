@@ -3118,6 +3118,34 @@
       let AssistantInfoComponent;
       let MessageIdContext;
 
+      const dayNumber = (intl, timestamp, timeZone) => {
+        const parts = Object.fromEntries(
+          intl
+            .formatDateToParts(timestamp, {
+              year: "numeric",
+              month: "numeric",
+              day: "numeric",
+              numberingSystem: "latn",
+              timeZone,
+            })
+            .map(({ type, value }) => [type, Number(value)]),
+        );
+        return Date.UTC(parts.year, parts.month - 1, parts.day) / 86_400_000;
+      };
+      const formatMessageTime = (timestamp) => {
+        const intl = native.intl ? shared.appScope?.get(native.intl) : null;
+        if (!intl) return formatAbsoluteTime(timestamp);
+        const timeZone = intl.timeZone;
+        const diff = dayNumber(intl, timestamp, timeZone) - dayNumber(intl, Date.now(), timeZone);
+        const options =
+          diff === 0
+            ? { hour: "numeric", minute: "2-digit", timeZone }
+            : diff < 0 && diff > -7
+              ? { hour: "numeric", minute: "2-digit", weekday: "long", timeZone }
+              : { hour: "numeric", minute: "2-digit", month: "short", day: "numeric", timeZone };
+        return intl.formatDate(timestamp, options);
+      };
+
       const useMessageMetadata = (conversationId, targetId, messageIds, assistant) => {
         const scope = shared.appScope;
         const subscribe = native.useCallback(
@@ -3126,10 +3154,10 @@
               current.get(native.mapping, conversationId);
               listener();
             });
-            pageWindow.addEventListener(CHATGPT_MESSAGE_INFO_EVENT, listener);
+            const unsubscribe = messageInfoSignal.subscribe(listener);
             return () => {
               stop();
-              pageWindow.removeEventListener(CHATGPT_MESSAGE_INFO_EVENT, listener);
+              unsubscribe();
             };
           },
           [scope, conversationId],
@@ -3159,14 +3187,17 @@
         return serialized === null ? [] : JSON.parse(serialized);
       };
 
-      shared.renderAssistantInfo = (conversationId, messageIds) => {
-        if (!chatgptMessageInfoEnabled || !AssistantInfoComponent) return null;
-        return native.createElement(
-          native.ErrorBoundary,
-          { key: "message-info" },
-          native.createElement(AssistantInfoComponent, { conversationId, messageIds }),
-        );
-      };
+      shared.assistantSlots.push({
+        active: () => chatgptMessageInfoEnabled && Boolean(AssistantInfoComponent),
+        render: (conversationId, messageIds) =>
+          chatgptMessageInfoEnabled && AssistantInfoComponent
+            ? native.createElement(
+                native.ErrorBoundary,
+                { key: "message-info" },
+                native.createElement(AssistantInfoComponent, { conversationId, messageIds }),
+              )
+            : null,
+      });
 
       bridge.message = (fn, assistant = false) => {
         if (assistant) {
@@ -3200,11 +3231,11 @@
               effort ? native.createElement("span", { className: "shrink-0" }, effort) : null,
               time === null
                 ? null
-                : native.createElement(native.messageTime, {
-                    className: "shrink-0",
-                    sentAtMs: time,
-                    title,
-                  }),
+                : native.createElement(
+                    "span",
+                    { className: "shrink-0", "data-markdown-copy": "exclude" },
+                    formatMessageTime(time),
+                  ),
             );
           }
           AssistantInfoComponent = AssistantMessageInfo;
@@ -3264,68 +3295,17 @@
         };
       };
 
-      patchSource(
+      wrapComponent(
         "消息信息模块",
-        messageModule,
-        (messages) => {
-          const user = findUserMessage(messages);
-          const actions = findMessageActions(messages);
-          append(
-            messages,
-            `${user}=${api}.message(${user});${actions}=${api}.message(${actions},true);`,
-          );
-        },
+        (source) =>
+          messageModule(source) &&
+          isUserMessageComponent(source) &&
+          isMessageActionsComponent(source),
+        [
+          [isUserMessageComponent, (fn) => bridge.message(fn, false)],
+          [isMessageActionsComponent, (fn) => bridge.message(fn, true)],
+        ],
         { page: "chat", use: usesInfo, after: [reactModule, contentModule] },
-      );
-
-      wrap(
-        "消息时间格式模块",
-        (source) =>
-          source.includes("weekdayFormat:") &&
-          source.includes("weekday:") &&
-          source.includes(".formatDate("),
-        (source) =>
-          source.includes("weekdayFormat:") &&
-          source.includes("weekday:") &&
-          source.includes(".formatDate("),
-        (fn) =>
-          function (props) {
-            const { intl } = props;
-            return fn({
-              ...props,
-              intl: {
-                ...intl,
-                formatDate: (value, options) =>
-                  intl.formatDate(value, { ...options, timeZone: intl.timeZone }),
-              },
-            });
-          },
-        { page: "chat", use: usesInfo },
-      );
-
-      hook(
-        "消息时间模块",
-        (source) => source.includes("nowMs:") && source.includes("weekdayFormat:"),
-        (exportsObject) => {
-          wrapExport(
-            exportsObject,
-            "消息时间组件",
-            (source) => source.includes("sentAtMs:") && source.includes("weekdayFormat:"),
-            (fn) => {
-              const wrapped = function (props) {
-                const result = fn(props);
-                return result
-                  ? native.cloneElement(result, {
-                      title: props.title ?? formatAbsoluteTime(props.sentAtMs),
-                    })
-                  : result;
-              };
-              native.messageTime = wrapped;
-              return wrapped;
-            },
-          );
-        },
-        { page: "chat", use: usesInfo, provides: ["messageTime"] },
       );
     }
 
@@ -4194,7 +4174,7 @@
         key: CHATGPT_MESSAGE_INFO_KEY,
         set: (value) => {
           chatgptMessageInfoEnabled = value;
-          pageWindow.dispatchEvent(new pageWindow.Event(CHATGPT_MESSAGE_INFO_EVENT));
+          messageInfoSignal.set(value);
         },
       },
       {
