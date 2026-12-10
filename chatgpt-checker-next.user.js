@@ -29,27 +29,34 @@
   const NOT_STARTED_BADGE = '<span style="color:#9ca3af"> (未开始)</span>';
 
   const byId = (id) => document.getElementById(id);
-
   const createOption = (value, text = value, disabled = false) =>
     Object.assign(document.createElement("option"), { value, textContent: text, disabled });
+  const defineGetter = (target, key, get) =>
+    Object.defineProperty(target, key, { configurable: true, enumerable: true, get });
+  const defineValue = (target, key, value) =>
+    Object.defineProperty(target, key, {
+      configurable: true,
+      enumerable: true,
+      writable: true,
+      value,
+    });
 
   function createSignal(initial) {
     let value = initial;
     const listeners = new Set();
+    const notify = () => {
+      for (const fn of listeners) fn();
+    };
     return {
       get: () => value,
+      notify,
       set(next) {
-        if (Object.is(value, next)) return;
-        value = next;
-        for (const listener of listeners) listener();
+        if (!Object.is(value, next)) {
+          value = next;
+          notify();
+        }
       },
-      notify() {
-        for (const listener of listeners) listener();
-      },
-      subscribe(listener) {
-        listeners.add(listener);
-        return () => listeners.delete(listener);
-      },
+      subscribe: (fn) => (listeners.add(fn), () => listeners.delete(fn)),
     };
   }
 
@@ -59,12 +66,13 @@
 
   const featureUnits = [];
   const entries = [];
-  const componentRules = [];
   const bindings = {};
   const reportedFailures = new Set();
 
+  const wrappedComponents = new WeakSet();
+  let enabledEntries = new Set();
+  let enabledRules = new Set();
   let runtimeRequire = null;
-  let resolvedComponents = new WeakMap();
   let environmentState = null;
   let injectionStarted = false;
   let moduleState = null;
@@ -75,15 +83,15 @@
     {},
     { get: (target, name) => (name in target ? target[name] : bindings[name]?.()) },
   );
+  const el = (...args) => native.createElement(...args);
+  const guard = (node, props = null) => el(native.ErrorBoundary, props, node);
 
   const createLazyContext = () => {
     let ctx;
+    const context = () => (ctx ??= native.createContext(null));
     return {
-      use: () => (ctx ? native.useContext(ctx) : null),
-      provide(value, children) {
-        ctx ??= native.createContext(null);
-        return native.createElement(ctx.Provider, { value }, children);
-      },
+      use: () => native.useContext(context()),
+      provide: (value, children) => el(context().Provider, { value }, children),
     };
   };
 
@@ -119,16 +127,20 @@
             ? spec.renderHtml(ui)
             : `<div id="${id}-container" class="checker-next-row"><span>${label}${ui.help(`${id}-tooltip`)}</span>${ui.toggleSwitch(id)}</div>`,
         bind(ui) {
-          ui.setTooltip(document.getElementById(`${id}-tooltip`), tooltip);
-          if (!isChatgptMode) return;
-          const input = document.getElementById(`${id}-toggle`);
+          ui.setTooltip(byId(`${id}-tooltip`), tooltip);
+          const input = isChatgptMode ? byId(`${id}-toggle`) : null;
           if (!(input instanceof HTMLInputElement)) return;
           input.checked = signal.get();
           input.addEventListener("change", () => set(input.checked));
         },
       },
     });
-    return { signal, get: signal.get, set };
+    return {
+      signal,
+      get: signal.get,
+      set,
+      use: () => native.useSyncExternalStore(signal.subscribe, signal.get, signal.get),
+    };
   }
 
   function getPage(pathname = pageWindow.location.pathname) {
@@ -137,16 +149,23 @@
     if (/^\/(?:c|share|g\/[^/]+\/(?:shared\/)?c)\//.test(pathname)) return "chat";
   }
 
-  function getActiveItems(page) {
-    const items = {};
-    for (const unit of featureUnits) {
-      if (unit.itemKey) items[unit.itemKey] = unit.active(page);
-    }
-    return items;
-  }
+  const getActiveItems = (page) =>
+    Object.fromEntries(
+      featureUnits.filter((u) => u.itemKey).map((u) => [u.itemKey, u.active(page)]),
+    );
 
-  const isEntryEnabled = (entry) =>
-    !entry.use || ALL_PAGES.some((page) => Boolean(entry.use(getActiveItems(page), page)));
+  const syncEnabledEntries = () => {
+    const pages = ALL_PAGES.map((page) => [page, getActiveItems(page)]);
+    const check = (use) => !use || pages.some(([page, items]) => Boolean(use(items, page)));
+    enabledEntries = new Set(entries.filter((e) => check(e.use)));
+    enabledRules = new Set(
+      entries.flatMap((e) =>
+        enabledEntries.has(e) && e.rules ? e.rules.filter((r) => check(r.use)) : [],
+      ),
+    );
+  };
+
+  const isEntryEnabled = (entry) => enabledEntries.has(entry);
 
   function reportFailure(message) {
     if (reportedFailures.has(message)) return;
@@ -160,24 +179,25 @@
     renderInjectionStatus();
   }
 
-  const reportOperationFailure = (operation, error) => {
+  const reportOperationFailure = (operation, error) =>
     console.error(`[CheckerNext] ${operation}失败：`, error);
-  };
 
-  function formatAbsoluteTime(timestamp) {
-    const intl = timestamp == null || !native.intl ? null : shared.appScope?.get(native.intl);
-    const parts = intl?.formatDateToParts(timestamp, {
-      year: "numeric",
-      month: "numeric",
-      day: "numeric",
-      hour: "2-digit",
-      minute: "2-digit",
-      second: "2-digit",
-      hourCycle: "h23",
-      numberingSystem: "latn",
-    });
+  function formatAbsoluteTime(ts) {
+    const parts =
+      ts == null || !native.intl
+        ? null
+        : shared.appScope?.get(native.intl)?.formatDateToParts(ts, {
+            year: "numeric",
+            month: "numeric",
+            day: "numeric",
+            hour: "2-digit",
+            minute: "2-digit",
+            second: "2-digit",
+            hourCycle: "h23",
+            numberingSystem: "latn",
+          });
     if (!parts) return "";
-    const v = Object.fromEntries(parts.map(({ type, value }) => [type, value]));
+    const v = Object.fromEntries(parts.map((p) => [p.type, p.value]));
     return `${v.year}-${Number(v.month)}-${Number(v.day)} ${v.hour}:${v.minute}:${v.second}`;
   }
 
@@ -199,15 +219,10 @@
   };
 
   const findExport = (exportsObject, label, select) => {
-    const byValue = new Map();
-    for (const [key, value] of readExports(exportsObject)) {
-      if (!(typeof select === "string" ? key === select : select(value, key))) continue;
-      const keys = byValue.get(value) ?? [];
-      if (!keys.length) byValue.set(value, keys);
-      keys.push(key);
-    }
-    const [value, keys] = single([...byValue.entries()], label);
-    return [keys, value];
+    const matches = readExports(exportsObject).filter(([key, value]) =>
+      typeof select === "string" ? key === select : select(value, key),
+    );
+    return [matches.map(([k]) => k), single([...new Set(matches.map(([, v]) => v))], label)];
   };
 
   const matchFunction = (select) => (value, key) =>
@@ -217,32 +232,37 @@
   const wrapExport = (exportsObject, label, select, createWrapper, source) => {
     const [keys, fn] = findExport(exportsObject, label, matchFunction(select));
     const wrapped = createWrapper(fn, source, exportsObject);
-    for (const key of keys) {
-      Object.defineProperty(exportsObject, key, {
-        configurable: true,
-        enumerable: true,
-        get: () => wrapped,
-      });
-    }
+    for (const key of keys) defineGetter(exportsObject, key, () => wrapped);
     return fn;
   };
 
-  const parseExportGetters = (source) => {
+  const parseExports = (source) => {
     const header = source.match(/^[^(]+\([^,]+,([^,]+),([^)]*)\)\{/);
-    const match =
-      header &&
-      source.match(
-        new RegExp(`${RegExp.escape(header[2])}\\.d\\(${RegExp.escape(header[1])},\\{([^{}]*)\\}`),
-      );
-    return match
-      ? Object.fromEntries(
-          [...match[1].matchAll(/(?:^|,)([\w$]+):\(\)=>([\w$.]+)/g)].map((m) => [m[1], m[2]]),
-        )
-      : {};
+    const call = header && `${header[2]}.d(${header[1]},{`;
+    let i = call ? source.lastIndexOf(call) : -1;
+    if (i < 0) return {};
+    const map = {};
+    let depth = 0;
+    for (i += call.length - 1; i < source.length; i++) {
+      const ch = source[i];
+      if (ch === "{") depth++;
+      else if (ch === "}") depth--;
+      else if (ch === ")" && depth === 0) break;
+      if (depth === 1 && (ch === "{" || ch === ",")) {
+        const m = /^([\w$]+):(?:\(\)=>)?([\w$.]+)(?=[,}])/.exec(source.slice(i + 1));
+        if (m) map[m[1]] = m[2];
+      }
+    }
+    return map;
   };
 
   const findExportBySymbol = (exportsObject, getters, symbol, label) =>
-    exportsObject[single(Object.entries(getters).filter(([, v]) => v === symbol), label)[0]];
+    exportsObject[
+      single(
+        Object.entries(getters).filter(([, v]) => v === symbol),
+        label,
+      )[0]
+    ];
 
   const imported = (source, reference, label) => {
     const [ns, key] = reference.split(".");
@@ -270,68 +290,99 @@
   const hook = (label, predicate, onExports, options = {}) =>
     registerEntry({ ...options, label, predicate, onExports });
 
-  const bind = (name, label, predicate, select, options = {}) => {
-    let cachedKey;
-    const matcher = options.raw ? select : matchFunction(select);
-    const entry = hook(
+  const bind = (name, label, predicate, select, options = {}) =>
+    hook(
       label,
       predicate,
       (exportsObject) => {
-        [[cachedKey]] = findExport(exportsObject, label, matcher);
+        native[name] = findExport(
+          exportsObject,
+          label,
+          options.raw ? select : matchFunction(select),
+        )[1];
       },
-      options,
+      { ...options, provides: [name] },
     );
-    bindings[name] = () => {
-      if (!entry.id || !runtimeRequire) return undefined;
-      const exportsObject = runtimeRequire(entry.id);
-      cachedKey ??= findExport(exportsObject, label, matcher)[0][0];
-      return exportsObject[cachedKey];
-    };
-    return entry;
+
+  const bindFunctions = (exports, selectors) => {
+    for (const [name, select] of Object.entries(selectors)) {
+      native[name] = findExport(exports, name, matchFunction(select))[1];
+    }
   };
 
   const wrap = (label, predicate, select, createWrapper, options = {}) =>
     hook(
       label,
       predicate,
-      (exportsObject, source) => {
-        wrapExport(exportsObject, label, select, createWrapper, source);
-      },
+      (exportsObject, source) => wrapExport(exportsObject, label, select, createWrapper, source),
       options,
     );
 
   const wrapComponent = (label, predicate, rules, options = {}) => {
     const pairs = typeof rules[0] === "function" ? [rules] : rules;
-    const entry = registerEntry({ ...options, label, predicate });
-    for (const [matchComponent, createWrapper] of pairs) {
-      componentRules.push({ entry, matchComponent, createWrapper });
+    const entry = registerEntry({ ...options, label, predicate, rules: [] });
+    for (const [matchComponent, createWrapper, use] of pairs) {
+      entry.rules.push({ matchComponent, createWrapper, use, wrappers: new WeakMap() });
     }
     return entry;
   };
 
-  const resolveComponentType = (type) => {
+  const isComponentLike = (v) =>
+    typeof v === "function" ||
+    Boolean(
+      v && typeof v === "object" && (isComponentLike(v.type) || typeof v.render === "function"),
+    );
+
+  const isElementFactoryHost = (ns) =>
+    Boolean(
+      ns &&
+      typeof ns === "object" &&
+      ns.Fragment &&
+      (typeof ns.jsx === "function" || typeof ns.createElement === "function"),
+    );
+
+  const resolveRecordComponent = (record, type) => {
     if (typeof type !== "function") {
-      if (type && typeof type === "object" && typeof type.type === "function") {
-        const cachedMemo = resolvedComponents.get(type);
-        if (cachedMemo) return cachedMemo;
-        const inner = resolveComponentType(type.type);
-        const nextMemo = inner === type.type ? type : { ...type, type: inner };
-        resolvedComponents.set(type, nextMemo);
-        return nextMemo;
-      }
-      return type;
+      if (!type || typeof type !== "object") return type;
+      const key = isComponentLike(type.type)
+        ? "type"
+        : typeof type.render === "function"
+          ? "render"
+          : null;
+      if (!key) return type;
+      const cached = record.components.get(type);
+      if (cached) return cached;
+      const inner = resolveRecordComponent(record, type[key]);
+      const next = inner === type[key] ? type : { ...type, [key]: inner };
+      record.components.set(type, next);
+      return next;
     }
-    const cached = resolvedComponents.get(type);
+    if (wrappedComponents.has(type)) return type;
+    const cached = record.components.get(type);
     if (cached) return cached;
     let source;
     let current = type;
-    for (const rule of componentRules) {
-      if (!isEntryEnabled(rule.entry)) continue;
-      source ??= Function.prototype.toString.call(type);
-      if (rule.matchComponent(source, type)) current = rule.createWrapper(current);
+    for (const entry of record.entries) {
+      if (!entry.rules || entry.multi) continue;
+      for (const rule of entry.rules) {
+        if (!enabledRules.has(rule)) continue;
+        source ??= Function.prototype.toString.call(type);
+        if (rule.matchComponent(source, type)) {
+          let wrapped = rule.wrappers.get(current);
+          if (!wrapped) {
+            wrapped = rule.createWrapper(current);
+            rule.wrappers.set(current, wrapped);
+            wrappedComponents.add(wrapped);
+          }
+          if (!rule.seen) {
+            rule.seen = true;
+            record.schedule();
+          }
+          current = wrapped;
+        }
+      }
     }
-    resolvedComponents.set(type, current);
-    resolvedComponents.set(current, current);
+    record.components.set(type, current);
     return current;
   };
 
@@ -424,49 +475,21 @@
   hook(
     "React 模块",
     (s) => s.includes(".useSyncExternalStore=") && s.includes(".createElement="),
-    (exportsObject) => {
-      const rawCreateElement = exportsObject.createElement;
-      registerNative({ ...exportsObject, createElement: rawCreateElement });
-      Object.defineProperty(exportsObject, "createElement", {
-        configurable: true,
-        enumerable: true,
-        writable: true,
-        value: (type, props, ...children) =>
-          rawCreateElement(resolveComponentType(type), props, ...children),
-      });
-    },
-  );
-
-  hook(
-    "JSX 运行时模块",
-    (s) => s.includes(".jsx=") && s.includes(".jsxs=") && s.includes(".Fragment="),
-    (exportsObject) => {
-      for (const key of ["jsx", "jsxs"]) {
-        const rawJsx = exportsObject[key];
-        if (typeof rawJsx !== "function") continue;
-        Object.defineProperty(exportsObject, key, {
-          configurable: true,
-          enumerable: true,
-          writable: true,
-          value: (type, props, itemKey) => rawJsx(resolveComponentType(type), props, itemKey),
-        });
-      }
-    },
+    registerNative,
   );
 
   const readsScope = (s) =>
     s.includes(".useMemo)") && s.includes(".chain=") && s.includes(".value=");
-  hook(
+  wrap(
     "状态作用域模块",
     readsScope,
-    (exportsObject) => {
-      const [[key], fn] = findExport(exportsObject, "状态作用域接口", matchFunction(readsScope));
+    readsScope,
+    (fn) => {
       const wrapped = afterCall(fn, (_, scope) => {
         if (scope.scope.__scopeBrand === "AppScope") {
           shared.appScope = scope;
           queueMicrotask(watchEnvironment);
-        }
-        if (
+        } else if (
           scope.scope.__scopeBrand === "ComposerScope" &&
           scope.value.kind === "new" &&
           scope.value.entrypoint === "home"
@@ -480,12 +503,8 @@
           }
         }
       });
-      Object.defineProperty(exportsObject, key, {
-        configurable: true,
-        enumerable: true,
-        get: () => wrapped,
-      });
       native.useScope = wrapped;
+      return wrapped;
     },
     { provides: ["useScope"] },
   );
@@ -494,9 +513,13 @@
     ["routeScope", "RouteScope"],
     ["composerScope", "ComposerScope"],
   ]) {
-    bind(name, brand, (s) => s.includes(`)("${brand}",`), (v) => v?.__scopeBrand === brand, {
-      raw: true,
-    });
+    bind(
+      name,
+      brand,
+      (s) => s.includes(`)("${brand}",`),
+      (v) => v?.__scopeBrand === brand,
+      { raw: true },
+    );
   }
 
   bind(
@@ -621,37 +644,21 @@
     const install = (require) => {
       if (typeof require.ir !== "function") throw new Error("原生模块加载接口未找到");
       runtimeRequire = require;
+      syncEnabledEntries();
       const rawModules = require.m;
-      const rawFactories = new Map();
-      const rawSources = new Map();
-      const matchedById = new Map();
-      const wrappedFactories = new Map();
-      const bootstrap = new Set(Object.keys(rawModules));
-      const chunks = new Map();
-      const routes = new Map();
-      const loads = new Map();
-      const loadErrors = new Map();
-      let initialRoutes;
+      const registry = new Map();
+      let pendingLoads = 0;
+      let routeModules;
       let router;
       let stopRouter;
       let scheduled = false;
 
-      const defineConfigurable = (exportsObject, getters, values) => {
-        for (const [src, asGetter] of [
-          [getters, true],
-          [values, false],
-        ]) {
-          if (!src) continue;
-          for (const key of Object.keys(src)) {
-            if (Object.hasOwn(exportsObject, key)) continue;
-            Object.defineProperty(
-              exportsObject,
-              key,
-              asGetter
-                ? { configurable: true, enumerable: true, get: src[key] }
-                : { configurable: true, enumerable: true, writable: true, value: src[key] },
-            );
-          }
+      const defineConfigurable = (target, getters, values) => {
+        for (const [k, get] of Object.entries(getters ?? {})) {
+          if (!Object.hasOwn(target, k)) defineGetter(target, k, get);
+        }
+        for (const [k, val] of Object.entries(values ?? {})) {
+          if (!Object.hasOwn(target, k)) defineValue(target, k, val);
         }
       };
       const configurableRequire = new Proxy(require, {
@@ -660,83 +667,57 @@
       });
 
       const schedule = () => {
-        if (scheduled) return;
-        scheduled = true;
-        queueMicrotask(publish);
-      };
-      const toUrl = (value) => new URL(value, pageWindow.location.href).href;
-      const remember = (namespace) => {
-        if (!namespace?.__webpack_modules__) return;
-        try {
-          if (!Array.isArray(namespace.__rspack_esm_ids)) {
-            throw new Error("原生模块资源标识未提供");
-          }
-          for (const id of namespace.__rspack_esm_ids) {
-            chunks.set(String(id), namespace.__webpack_modules__);
-          }
-        } catch (error) {
-          reportInjectionFailure(`原生模块登记失败：${error}`);
+        if (!scheduled) {
+          scheduled = true;
+          queueMicrotask(publish);
         }
       };
 
       const inspect = () => {
-        const manifest = pageWindow.__reactRouterManifest;
-        const ids = router?.state.matches.map(({ route }) => route.id) ?? initialRoutes;
-        if (!ids?.length) {
-          return { delivered: false, pending: ["原生路由入口"], loading: [], errors: [], refresh: [] };
-        }
-        const files = new Set();
-        for (const id of ids) {
-          const route = manifest?.routes?.[id];
-          if (!route) throw new Error(`原生路由定义未找到：${id}`);
-          for (const file of [
-            route.module,
-            route.clientLoaderModule,
-            route.clientActionModule,
-            ...(route.imports ?? []),
-          ]) {
-            if (file) files.add(toUrl(file));
-          }
+        const ids =
+          router?.state.matches.map(({ route }) => route.id) ??
+          (routeModules ? Object.keys(routeModules) : []);
+        if (!ids.length) {
+          return {
+            delivered: false,
+            pending: ["原生路由入口"],
+            loading: false,
+            errors: [],
+            refresh: [],
+          };
         }
         const page = getPage(router?.state.location.pathname);
         const items = getActiveItems(page);
-        const hasMissing = entries.some(
-          (e) =>
-            (e.page === undefined || e.page === page) &&
-            (!e.use || e.use(items, page)) &&
-            e.id === undefined,
+        const activeEntries = entries.filter(
+          (e) => (e.page === undefined || e.page === page) && (!e.use || e.use(items, page)),
         );
-        const pending = ids.filter((id) => !routes.has(id));
-        const loading = [...loads.keys()]
-          .filter((file) => files.has(file) || hasMissing)
-          .map((file) => new URL(file).pathname);
-        const errors = [...loadErrors]
-          .filter(([file]) => files.has(file) || hasMissing)
-          .map(([file, error]) => `${file} 加载失败：${error}`);
-        if (pending.length || loading.length) {
-          return { delivered: false, pending, loading, errors, refresh: [] };
+        const pending = ids.filter((id) => !routeModules?.[id]);
+        const loading = pendingLoads > 0 && activeEntries.some((e) => e.id === undefined);
+        if (pending.length || loading) {
+          return { delivered: false, pending, loading, errors: [], refresh: [] };
         }
-        const candidates = new Set(bootstrap);
-        for (const modMap of chunks.values()) {
-          for (const id of Object.keys(modMap)) candidates.add(id);
-        }
-        for (const id of ids) {
-          const modules = routes.get(id)?.__webpack_modules__;
-          if (!modules) throw new Error(`原生路由模块结构未识别：${id}`);
-          for (const key of Object.keys(modules)) candidates.add(key);
-        }
+        const errors = [];
         const refresh = [];
-        for (const entry of entries) {
-          if (entry.page !== undefined && entry.page !== page) continue;
+        const unseen = [];
+        for (const entry of activeEntries) {
           const feature = entry.use?.(items, page);
-          if (entry.use && !feature) continue;
           const prefix = feature ? `${feature}：` : "";
           if (entry.error) errors.push(prefix + entry.error);
-          else if (entry.id === undefined || !candidates.has(entry.id)) {
-            errors.push(`${prefix}${entry.label}匹配到 0 个结果`);
-          } else if (entry.needsRefresh) refresh.push(feature || entry.label);
+          else if (entry.id === undefined) errors.push(`${prefix}${entry.label}匹配到 0 个结果`);
+          else if (entry.needsRefresh) refresh.push(feature || entry.label);
+          else if (((entry.onExports || entry.imports) && !entry.applied) || entry.pendingImports)
+            pending.push(prefix + entry.label);
+          else if (entry.rules?.some((rule) => (!rule.use || rule.use(items, page)) && !rule.seen))
+            unseen.push(prefix + entry.label);
         }
-        return { delivered: true, pending, loading, errors, refresh: [...new Set(refresh)] };
+        return {
+          delivered: true,
+          pending,
+          loading: false,
+          errors,
+          refresh: [...new Set(refresh)],
+          unseen,
+        };
       };
 
       function publish() {
@@ -747,7 +728,7 @@
           moduleState = {
             delivered: true,
             pending: [],
-            loading: [],
+            loading: false,
             errors: [String(error)],
             refresh: [],
           };
@@ -756,134 +737,163 @@
         renderInjectionStatus();
       }
 
-      const wrapFactory = (id) => {
-        let wrapped = wrappedFactories.get(id);
-        if (!wrapped) {
-          const factory = rawFactories.get(id);
-          const source = rawSources.get(id);
-          wrapped = function (module, exports) {
-            const result = Reflect.apply(factory, this, [module, exports, configurableRequire]);
-            for (const entry of matchedById.get(id) ?? []) {
-              if (!entry.onExports || !isEntryEnabled(entry) || entry.multi || entry.applied) {
-                continue;
-              }
-              entry.applied = true;
-              try {
-                entry.onExports(module.exports, source);
-              } catch (error) {
-                entry.error = `${entry.label}挂接失败：${error}`;
-                schedule();
-              }
+      const needsFactory = (entry) => entry.onExports || entry.rules || entry.imports;
+      const failed = (entry, error) => {
+        entry.error = `${entry.label}挂接失败：${error}`;
+        schedule();
+      };
+
+      const createRecordRequire = (record, active, source) => {
+        const imports = new Map();
+        for (const entry of active) {
+          if (!entry.imports) continue;
+          try {
+            const changes = entry.imports(source);
+            entry.pendingImports = changes.length;
+            for (const [ref, descriptor] of changes) {
+              const [id, key] = imported(source, ref, entry.label);
+              const list = imports.get(id) ?? [];
+              imports.set(id, list);
+              list.push({ key, descriptor, entry });
             }
-            return result;
-          };
-          wrappedFactories.set(id, wrapped);
-        }
-        for (const entry of matchedById.get(id) ?? []) {
-          if (entry.eager && isEntryEnabled(entry) && !entry.multi && !entry.eagerQueued) {
-            entry.eagerQueued = true;
-            queueMicrotask(() => {
-              try {
-                require(id);
-              } catch (error) {
-                entry.error = `读取${entry.label}失败：${error}`;
-                schedule();
-              }
-            });
+          } catch (error) {
+            failed(entry, error);
           }
         }
-        return wrapped;
+        const views = new Map();
+        return new Proxy(configurableRequire, {
+          apply(target, receiver, args) {
+            const ns = Reflect.apply(target, receiver, args);
+            const id = args[0];
+            if (views.has(id)) return views.get(id);
+            const rules = record.componentHooks && isElementFactoryHost(ns);
+            if (!rules && !imports.has(id)) return ns;
+            const view = Object.create(ns);
+            if (rules) {
+              for (const key of ["jsx", "jsxs", "createElement"]) {
+                const raw = ns[key];
+                if (typeof raw === "function")
+                  defineValue(view, key, (type, ...rest) =>
+                    raw(resolveRecordComponent(record, type), ...rest),
+                  );
+              }
+            }
+            for (const { key, descriptor, entry } of imports.get(id) ?? []) {
+              try {
+                if (!Object.hasOwn(ns, key)) throw new Error(`原生导出未找到：${key}`);
+                Object.defineProperty(view, key, descriptor(ns[key]));
+                if (!--entry.pendingImports && !entry.onExports) entry.applied = true;
+                schedule();
+              } catch (error) {
+                failed(entry, error);
+              }
+            }
+            views.set(id, view);
+            return view;
+          },
+        });
+      };
+
+      const wrapFactory = (record) => {
+        record.wrapped ??= function (module, exports) {
+          const active = record.entries.filter((e) => !e.multi && isEntryEnabled(e));
+          record.componentHooks = active.some((e) => e.rules);
+          const source = record.factory.toString();
+          const req =
+            record.componentHooks || active.some((e) => e.imports)
+              ? createRecordRequire(record, active, source)
+              : configurableRequire;
+          const result = record.factory.call(this, module, exports, req);
+          if (record.componentHooks) {
+            for (const [key, val] of readExports(module.exports)) {
+              if (isComponentLike(val))
+                defineGetter(module.exports, key, () => resolveRecordComponent(record, val));
+            }
+          }
+          for (const entry of active) {
+            if (!entry.onExports || entry.error) continue;
+            try {
+              entry.onExports(module.exports, source);
+              entry.applied = true;
+            } catch (error) {
+              failed(entry, error);
+            }
+          }
+          schedule();
+          return result;
+        };
+        return record.wrapped;
       };
 
       const multiError = (entry) => `${entry.label}挂接失败：Error: ${entry.label}匹配到多个模块`;
 
       const discover = (id, factory) => {
-        if (rawFactories.get(id) === factory) return rawModules[id];
+        if (registry.get(id)?.factory === factory) return rawModules[id];
         const source = factory.toString();
-        rawFactories.set(id, factory);
-        rawSources.set(id, source);
+        const matched = entries.filter((e) => e.predicate(source));
+        if (!matched.length) return factory;
+        const record = { factory, entries: matched, components: new WeakMap(), schedule };
+        registry.set(id, record);
         let needsIntercept = false;
-        for (const entry of entries) {
-          if (!entry.predicate(source)) continue;
-          let list = matchedById.get(id);
-          if (!list) {
-            list = [];
-            matchedById.set(id, list);
-          }
-          list.push(entry);
+        for (const entry of matched) {
           if (entry.id === undefined) entry.id = id;
           else if (entry.id !== id) {
             entry.multi = true;
             if (isEntryEnabled(entry)) entry.error = multiError(entry);
           }
-          if (entry.onExports && isEntryEnabled(entry)) needsIntercept = true;
-          schedule();
+          if (needsFactory(entry) && isEntryEnabled(entry)) needsIntercept = true;
+          if (entry.onDiscover && !entry.multi) queueMicrotask(entry.onDiscover);
         }
-        return needsIntercept ? wrapFactory(id) : factory;
+        schedule();
+        return needsIntercept ? wrapFactory(record) : factory;
       };
 
       refreshModuleState = () => {
-        resolvedComponents = new WeakMap();
-        for (const entry of entries) {
-          if (!isEntryEnabled(entry)) {
-            entry.needsRefresh = false;
-          } else if (entry.multi) {
-            entry.error = multiError(entry);
-          } else if (entry.onExports && entry.id !== undefined && !entry.applied) {
-            if (Object.hasOwn(require.c, entry.id)) {
-              entry.needsRefresh = true;
-            } else {
-              entry.needsRefresh = false;
-              rawModules[entry.id] = wrapFactory(entry.id);
-            }
+        const previous = enabledRules;
+        syncEnabledEntries();
+        for (const [id, record] of registry) {
+          if (
+            record.entries.some((e) =>
+              e.rules?.some((r) => previous.has(r) !== enabledRules.has(r)),
+            )
+          ) {
+            record.components = new WeakMap();
           }
+          const cached = Object.hasOwn(require.c, id);
+          let enabled = false;
+          for (const entry of record.entries) {
+            const active = isEntryEnabled(entry) && needsFactory(entry);
+            if (active && entry.multi) entry.error = multiError(entry);
+            if (!active || entry.multi) {
+              entry.needsRefresh = false;
+              continue;
+            }
+            enabled = true;
+            entry.needsRefresh = cached && (entry.rules ? !record.componentHooks : !entry.applied);
+          }
+          if (!cached) rawModules[id] = enabled ? wrapFactory(record) : record.factory;
         }
         schedule();
       };
 
-      for (const [id, factory] of Object.entries(rawModules)) {
+      for (const [id, factory] of Object.entries(rawModules))
         rawModules[id] = discover(id, factory);
-      }
       require.m = new Proxy(rawModules, {
         set(target, id, factory) {
           target[id] = discover(id, factory);
           return true;
         },
       });
-      const register = require.C;
-      require.C = function (namespace) {
-        const result = register.call(this, namespace);
-        remember(namespace);
-        return result;
+      const settleLoad = () => {
+        pendingLoads--;
+        schedule();
       };
       const importModule = require.ir;
-      require.ir = function (resource) {
-        const promise = importModule.call(this, resource);
-        const manifest = pageWindow.__reactRouterManifest;
-        const file = new URL(
-          resource,
-          manifest ? toUrl(manifest.entry.imports[0]) : pageWindow.location.href,
-        ).href;
-        loads.set(file, promise);
-        loadErrors.delete(file);
+      require.ir = function (...args) {
+        const promise = importModule.apply(this, args);
+        pendingLoads++;
         schedule();
-        promise.then(
-          (namespace) => {
-            remember(namespace);
-            if (loads.get(file) === promise) {
-              loads.delete(file);
-              loadErrors.delete(file);
-            }
-            schedule();
-          },
-          (error) => {
-            if (loads.get(file) === promise) {
-              loads.delete(file);
-              loadErrors.set(file, String(error));
-            }
-            schedule();
-          },
-        );
+        promise.then(settleLoad, settleLoad);
         return promise;
       };
       const observe = (name, receive) => {
@@ -907,21 +917,14 @@
         if (current !== undefined) set(current);
       };
       observe("__reactRouterRouteModules", (value) => {
-        initialRoutes = Object.keys(value);
-        routes.clear();
-        for (const [id, namespace] of Object.entries(value)) {
-          remember(namespace);
-          routes.set(id, namespace);
-        }
-        return new Proxy(value, {
-          set(target, id, namespace) {
-            target[id] = namespace;
-            remember(namespace);
-            routes.set(id, namespace);
+        routeModules = new Proxy(value, {
+          set(target, id, ns) {
+            target[id] = ns;
             schedule();
             return true;
           },
         });
+        return routeModules;
       });
       observe("__reactRouterDataRouter", (value) => {
         stopRouter?.();
@@ -3981,17 +3984,21 @@
 
   function renderInjectionStatus() {
     if (!isChatgptMode) return;
-    const statusEl = document.getElementById("chatgpt-injection-status");
-    const trigger = document.getElementById("chatgpt-module-injection-tooltip");
+    const statusEl = byId("chatgpt-injection-status");
+    const trigger = byId("chatgpt-module-injection-tooltip");
     if (!statusEl) return;
 
     const items = Object.values(getActiveItems(getPage()))
       .filter(Boolean)
       .map((item) => `• ${item}`)
       .join("\n");
-    const errors = [...(injectionFailure ? [injectionFailure] : []), ...(moduleState?.errors ?? [])];
-    const loading = moduleState?.loading ?? [];
+    const errors = [
+      ...(injectionFailure ? [injectionFailure] : []),
+      ...(moduleState?.errors ?? []),
+    ];
+    const loading = Boolean(moduleState?.loading);
     const pending = moduleState?.pending ?? ["原生路由入口"];
+    const unseen = moduleState?.unseen ?? [];
     const refreshList = moduleState?.refresh ?? [];
     const enabled = moduleInjection.get();
     const refreshNote =
@@ -4007,15 +4014,17 @@
     if (errors.length) [label, color] = ["注入失败", "#ff6b6b"];
     else if (refreshNote) [label, color] = ["刷新生效", "#ffd700"];
     else if (!enabled) [label, color] = ["注入关闭", "#bbbbbb"];
-    else if (loading.length) [label, color] = ["加载中", "#bbbbbb"];
-    else if (moduleState?.delivered && !pending.length) [label, color] = ["注入成功", "#98fb98"];
+    else if (loading) [label, color] = ["加载中", "#bbbbbb"];
+    else if (moduleState?.delivered && !pending.length)
+      [label, color] = [unseen.length ? "已就绪" : "注入成功", "#98fb98"];
 
     const notes = [...errors];
     if (refreshNote) notes.push(refreshNote);
     if (label === "注入关闭") notes.push("模块注入已关闭。");
     if (injectionStarted) {
-      if (loading.length) notes.push(`正在加载：\n${loading.map((f) => `• ${f}`).join("\n")}`);
+      if (loading) notes.push("正在加载页面模块。");
       if (pending.length) notes.push(`待接入：\n${pending.map((p) => `• ${p}`).join("\n")}`);
+      if (unseen.length) notes.push(`待组件匹配：\n${unseen.map((p) => `• ${p}`).join("\n")}`);
       if (label === "注入成功") notes.push(`当前页面已注入：\n${items}`);
     }
     statusEl.innerText = label;
