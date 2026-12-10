@@ -100,6 +100,7 @@
     homeScope: null,
     assistantSlots: [],
     assistantActionsCtx: createLazyContext(),
+    messageInfo: null,
     useAssistantCopy: null,
   };
 
@@ -2633,9 +2634,6 @@
       activeLabel: "显示时间和模型",
       pages: ["chat"],
     });
-    const messageIdCtx = createLazyContext();
-    let AssistantInfoComponent;
-
     const dayNumber = (intl, ts, timeZone) => {
       const p = Object.fromEntries(
         intl
@@ -2653,7 +2651,7 @@
 
     const formatMessageTime = (ts) => {
       const intl = native.intl ? shared.appScope?.get(native.intl) : null;
-      if (!intl) return formatAbsoluteTime(ts);
+      if (!intl) return "";
       const timeZone = intl.timeZone;
       const diff = dayNumber(intl, ts, timeZone) - dayNumber(intl, Date.now(), timeZone);
       const opts =
@@ -2666,156 +2664,99 @@
     };
 
     const useMessageMetadata = (conversationId, targetId, messageIds, assistant) => {
-      const scope = shared.appScope;
-      const subscribe = native.useCallback(
-        (listener) => {
-          const stop = scope.watch((current) => {
-            current.get(native.mapping, conversationId);
-            listener();
-          });
-          const unsub = messageInfo.signal.subscribe(listener);
-          return () => {
-            stop();
-            unsub();
-          };
-        },
-        [scope, conversationId],
-      );
-      const snapshot = () => {
-        if (!messageInfo.get() || !scope) return null;
-        const mapping = scope.get(native.mapping, conversationId);
-        const resolvedId =
-          targetId ??
-          messageIds?.findLast((id) => {
-            const msg = mapping?.[id]?.message;
-            return (
-              msg?.author.role === "assistant" &&
-              msg.metadata?.is_visually_hidden_from_conversation !== true
-            );
-          });
-        const msg = mapping?.[resolvedId]?.message;
-        const meta = msg?.metadata ?? {};
-        return JSON.stringify([
-          msg?.create_time ?? null,
-          assistant ? (meta.resolved_model_slug ?? meta.model_slug ?? null) : null,
-          assistant ? (meta.thinking_effort ?? null) : null,
-          assistant ? (meta.default_model_slug ?? meta.model_slug ?? null) : null,
-        ]);
-      };
-      const raw = native.useSyncExternalStore(subscribe, snapshot, snapshot);
-      return raw === null ? [] : JSON.parse(raw);
+      const enabled = messageInfo.use();
+      const mapping = native.useValue(enabled ? native.mapping : null, conversationId);
+      if (!enabled || !mapping) return [];
+      const resolvedId =
+        targetId ??
+        messageIds?.findLast((id) => {
+          const msg = mapping[id]?.message;
+          return (
+            msg?.author.role === "assistant" &&
+            msg.metadata?.is_visually_hidden_from_conversation !== true
+          );
+        });
+      const msg = mapping[resolvedId]?.message;
+      const meta = msg?.metadata ?? {};
+      return [
+        msg?.create_time ?? null,
+        assistant ? (meta.resolved_model_slug ?? meta.model_slug ?? null) : null,
+        assistant ? (meta.thinking_effort ?? null) : null,
+        assistant ? (meta.default_model_slug ?? meta.model_slug ?? null) : null,
+      ];
     };
 
-    shared.assistantSlots.push({
-      active: () => messageInfo.get() && Boolean(AssistantInfoComponent),
-      render: (conversationId, messageIds) =>
-        messageInfo.get() && AssistantInfoComponent
-          ? native.createElement(
-              native.ErrorBoundary,
-              { key: "message-info" },
-              native.createElement(AssistantInfoComponent, { conversationId, messageIds }),
-            )
-          : null,
-    });
-
+    function AssistantMessageInfo({ conversationId, targetId, messageIds, sentAtMs }) {
+      const [created, model, effort, requested] = useMessageMetadata(
+        conversationId,
+        targetId,
+        messageIds,
+        true,
+      );
+      const time = sentAtMs ?? (created == null ? null : created * 1000);
+      if (time === null && !model && !effort) return null;
+      const title = [
+        time === null ? null : formatAbsoluteTime(time),
+        model ? `响应模型：${model}` : null,
+        requested && requested !== model ? `请求模型：${requested}` : null,
+        effort ? `思考强度：${effort}` : null,
+      ]
+        .filter(Boolean)
+        .join("\n");
+      return el(
+        "span",
+        {
+          className: "ms-2 flex min-w-0 max-w-full items-center gap-2 text-xs text-tertiary",
+          "data-checker-message-info": "",
+          title,
+        },
+        model ? el("span", { className: "truncate" }, model) : null,
+        effort ? el("span", { className: "shrink-0" }, effort) : null,
+        time === null
+          ? null
+          : el(
+              "span",
+              { className: "shrink-0", "data-markdown-copy": "exclude" },
+              formatMessageTime(time),
+            ),
+      );
+    }
+    shared.messageInfo = {
+      ...messageInfo,
+      render: (context, sentAtMs) =>
+        guard(
+          el(AssistantMessageInfo, {
+            conversationId: context.conversationId,
+            targetId: context.assistantItem?.latestMessageId ?? context.assistantItem?.messageId,
+            messageIds: context.favoriteSourceMessageIds,
+            sentAtMs,
+          }),
+        ),
+    };
     wrapComponent(
-      "消息信息模块",
-      (s) => isMessageModule(s) && isUserMessage(s) && isMessageActions(s),
+      "用户消息时间",
+      (s) => isMessageModule(s) && isUserMessage(s),
       [
-        [
-          isUserMessage,
-          (fn) => {
-            function UserMessageInfo(props) {
-              const { item } = props;
-              const [created] = useMessageMetadata(
-                props.conversationId,
-                item.latestMessageId ?? item.serverMessageId ?? item.messageId,
-                undefined,
-                false,
-              );
-              const time = created == null ? null : created * 1000;
-              return native.createElement(
-                fn,
-                time === null ? props : { ...props, item: { ...item, sentAtMs: time } },
-              );
-            }
-            return (props) => {
-              const message = native.createElement(fn, props);
-              return props.item?.type === "user-message"
-                ? native.createElement(
-                    native.ErrorBoundary,
-                    { fallback: message },
-                    native.createElement(UserMessageInfo, props),
-                  )
-                : message;
-            };
-          },
-        ],
-        [
-          isMessageActions,
-          (fn) => {
-            function AssistantMessageInfo(props) {
-              const [created, model, effort, requested] = useMessageMetadata(
-                props.conversationId,
-                messageIdCtx.use(),
-                props.messageIds,
-                true,
-              );
-              const time = created == null ? null : created * 1000;
-              if (time === null && !model && !effort) return null;
-              const title = [
-                time === null ? null : formatAbsoluteTime(time),
-                model ? `响应模型：${model}` : null,
-                requested && requested !== model ? `请求模型：${requested}` : null,
-                effort ? `思考强度：${effort}` : null,
-              ]
-                .filter(Boolean)
-                .join("\n");
-              return native.createElement(
-                "span",
-                {
-                  className: "ms-2 flex min-w-0 max-w-full items-center gap-2 text-xs text-tertiary",
-                  "data-checker-message-info": "",
-                  title,
-                },
-                model ? native.createElement("span", { className: "truncate" }, model) : null,
-                effort ? native.createElement("span", { className: "shrink-0" }, effort) : null,
-                time === null
-                  ? null
-                  : native.createElement(
-                      "span",
-                      { className: "shrink-0", "data-markdown-copy": "exclude" },
-                      formatMessageTime(time),
-                    ),
-              );
-            }
-            AssistantInfoComponent = AssistantMessageInfo;
-            return (props) => {
-              const result = fn({
-                ...props,
-                sourcesAction: native.createElement(
-                  native.Fragment,
-                  null,
-                  props.sourcesAction,
-                  native.createElement(
-                    native.ErrorBoundary,
-                    null,
-                    native.createElement(AssistantMessageInfo, {
-                      conversationId: props.conversationId,
-                      messageIds: props.favoriteSourceMessageIds,
-                    }),
-                  ),
-                ),
-              });
-              return messageIdCtx.provide(
-                result?.props?.messageId ??
-                  props.assistantItem?.latestMessageId ??
-                  props.assistantItem?.messageId,
-                result,
-              );
-            };
-          },
-        ],
+        isUserMessage,
+        (fn) => {
+          function UserMessageTime(props) {
+            const { item } = props;
+            const [created] = useMessageMetadata(
+              props.conversationId,
+              item.latestMessageId ?? item.serverMessageId ?? item.messageId,
+              undefined,
+              false,
+            );
+            return el(
+              fn,
+              created == null ? props : { ...props, item: { ...item, sentAtMs: created * 1000 } },
+            );
+          }
+          return (props) =>
+            props.item?.type === "user-message" && props.item.sentAtMs == null
+              ? guard(el(UserMessageTime, props), { fallback: el(fn, props) })
+              : el(fn, props);
+        },
       ],
       { page: "chat", use: (items) => items.info },
     );
@@ -2888,14 +2829,31 @@
       actionRowProps,
       (fn) => {
         const wrapped = (props) => {
-          const earlyEnabled = useEarlyActions();
+          const earlyEnabled = earlyActions.use();
           const context = shared.assistantActionsCtx.use();
           const earlyText =
-            earlyEnabled && !props.canCopy ? earlyCopyText(context?.assistantItem, props.isImage) : "";
+            earlyEnabled && !props.canCopy
+              ? earlyCopyText(context?.assistantItem, props.isImage)
+              : "";
           const customCopy = shared.useAssistantCopy(context);
-          if (!earlyEnabled && !earlyText && !customCopy) return native.createElement(fn, props);
-          return native.createElement(fn, {
+          const showInfo = shared.messageInfo.use() && context;
+          if (!earlyEnabled && !customCopy && !showInfo) return el(fn, props);
+          return el(fn, {
             ...props,
+            ...(showInfo
+              ? {
+                  sentAtMs: null,
+                  beforeOverflowActions: el(
+                    native.Fragment,
+                    null,
+                    props.beforeOverflowActions,
+                    shared.messageInfo.render(
+                      context,
+                      props.sentAtMs ?? context.assistantItem?.sentAtMs,
+                    ),
+                  ),
+                }
+              : {}),
             alwaysShowActions: props.alwaysShowActions || earlyEnabled,
             canCopy: props.canCopy || Boolean(earlyText),
             ...(customCopy
@@ -2905,7 +2863,11 @@
                   getCopyText: customCopy,
                 }
               : earlyText
-                ? { copyText: earlyText }
+                ? {
+                    copyText: earlyText,
+                    getCopyText: context?.getCopyText,
+                    getCopyHtml: context?.getCopyHtml,
+                  }
                 : {}),
           });
         };
@@ -2914,7 +2876,7 @@
       },
       {
         page: "chat",
-        use: (items) => items.early || items.raw || items.details,
+        use: (items) => items.info || items.early || items.raw || items.details,
         provides: ["actionRow"],
       },
     );
