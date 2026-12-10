@@ -2546,7 +2546,6 @@
       activeLabel: "自动批准工具",
       pages: ["chat"],
     });
-    const useApprovalEnabled = useSignal(approval.signal);
     wrapComponent(
       "授权组件模块",
       (s) =>
@@ -2557,7 +2556,7 @@
       [
         (s) => s.includes("scopedApproveAction:") && s.includes("approveDisabled:"),
         (fn) => (props) => {
-          const enabled = useApprovalEnabled();
+          const enabled = approval.use();
           const item = native.useMemo(() => {
             if (!enabled) return props.item;
             const request = props.item.request;
@@ -2591,16 +2590,30 @@
             props.conversationId,
           );
           const attempted = native.useRef(null);
-          const actions = target == null ? null : card.props.actions;
+          const actions = target == null ? null : card?.props?.actions;
           const automatic =
-            target != null && status != null && status !== "error" && !actions.approveDisabled;
+            typeof actions?.onApprove === "function" &&
+            status != null &&
+            status !== "error" &&
+            !actions.approveDisabled;
           const hidden = automatic && (attempted.current !== target || actions.isLoading);
           native.useEffect(() => {
-            if (!automatic || status !== "idle" || actions.isLoading || attempted.current === target) {
+            if (
+              !automatic ||
+              status !== "idle" ||
+              actions.isLoading ||
+              attempted.current === target
+            ) {
               return;
             }
             attempted.current = target;
-            actions.onApprove();
+            try {
+              Promise.resolve(actions.onApprove()).catch((error) =>
+                reportOperationFailure("自动批准工具", error),
+              );
+            } catch (error) {
+              reportOperationFailure("自动批准工具", error);
+            }
           }, [automatic, actions, target, status]);
           return hidden ? null : card;
         },
