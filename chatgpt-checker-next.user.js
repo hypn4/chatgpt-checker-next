@@ -2526,11 +2526,10 @@
       (s) => s.includes('"chatgpt.pythonExecution.status"') && isAnalysis(s),
       [
         isAnalysis,
-        (fn) => (props) =>
-          native.createElement(
-            fn,
-            autoCollapse.get() ? { ...props, defaultExpanded: false } : props,
-          ),
+        (fn) => (props) => {
+          const enabled = autoCollapse.use();
+          return el(fn, enabled ? { ...props, defaultExpanded: false } : props);
+        },
       ],
       { page: "chat", use: (items) => items.collapse },
     );
