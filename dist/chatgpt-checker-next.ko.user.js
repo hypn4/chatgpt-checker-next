@@ -4,7 +4,7 @@
 // @homepage     https://github.com/hypn4/chatgpt-checker-next
 // @author       zetaloop, hypn4 (한국어 현지화)
 // @icon         data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+PHBhdGggZmlsbD0iIzJjM2U1MCIgZD0iTTMyIDJDMTUuNDMyIDIgMiAxNS40MzIgMiAzMnMxMy40MzIgMzAgMzAgMzAgMzAtMTMuNDMyIDMwLTMwUzQ4LjU2OCAyIDMyIDJ6bTAgNTRjLTEzLjIzMyAwLTI0LTEwLjc2Ny0yNC0yNFMxOC43NjcgOCAzMiA4czI0IDEwLjc2NyAyNCAyNFM0NS4yMzMgNTYgMzIgNTZ6Ii8+PHBhdGggZmlsbD0iIzNkYzJmZiIgZD0iTTMyIDEyYy0xMS4wNDYgMC0yMCA4Ljk1NC0yMCAyMHM4Ljk1NCAyMCAyMCAyMCAyMC04Ljk1NCAyMC0yMFM0My4wNDYgMTIgMzIgMTJ6bTAgMzZjLTguODM3IDAtMTYtNy4xNjMtMTYtMTZzNy4xNjMtMTYgMTYtMTYgMTYgNy4xNjMgMTYgMTZTNDAuODM3IDQ4IDMyIDQ4eiIvPjxwYXRoIGZpbGw9IiMwMGZmN2YiIGQ9Ik0zMiAyMGMtNi42MjcgMC0xMiA1LjM3My0xMiAxMnM1LjM3MyAxMiAxMiAxMiAxMi01LjM3MyAxMi0xMlMzOC42MjcgMjAgMzIgMjB6bTAgMjBjLTQuNDE4IDAtOC0zLjU4Mi04LThzMy41ODItOCA4LTggOCAzLjU4MiA4IDgtMy41ODIgOC04IDh6Ii8+PGNpcmNsZSBmaWxsPSIjZmZmIiBjeD0iMzIiIGN5PSIzMiIgcj0iNCIvPjwvc3ZnPg==
-// @version      6.1.0.1
+// @version      6.1.0.2
 // @description  ChatGPT와 Codex의 계정, 사용량 및 서비스 정보를 확인합니다.
 // @match        *://chatgpt.com/*
 // @grant        GM_addElement
@@ -168,12 +168,12 @@
 
   function reportInjectionFailure(error) {
     injectionFailure = String(error);
-    reportFailure(`모듈 주입 실패:${error}`);
+    reportFailure(`모듈 주입 실패: ${error}`);
     renderInjectionStatus();
   }
 
   const reportOperationFailure = (operation, error) =>
-    console.error(`[CheckerNext] ${operation}) 실패: `, error);
+    console.error(`[CheckerNext] ${operation} 실패:`, error);
 
   function formatAbsoluteTime(ts) {
     const parts =
@@ -671,7 +671,7 @@
           const feature = entry.use?.(items, page);
           const prefix = feature ? `${feature}：` : "";
           if (entry.error) errors.push(prefix + entry.error);
-          else if (entry.id === undefined) errors.push(`${prefix}${entry.label}일치하는 결과 0개`);
+          else if (entry.id === undefined) errors.push(`${prefix}${entry.label}에서 일치하는 결과 0개`);
           else if (entry.needsRefresh) refresh.push(feature || entry.label);
           else if (entry.loadError)
             pending.push(`${entry.label}（라우트 리소스 로드 실패: ${entry.loadError}）`);
@@ -702,12 +702,12 @@
             refresh: [],
           };
         }
-        for (const error of moduleState.errors) reportFailure(`모듈 주입 실패:${error}`);
+        for (const error of moduleState.errors) reportFailure(`모듈 주입 실패: ${error}`);
         renderInjectionStatus();
       }
 
       const failed = (entry, error) => {
-        entry.error = `${entry.label}후킹 실패:${error}`;
+        entry.error = `${entry.label} 연결 실패: ${error}`;
         schedule();
       };
 
@@ -840,7 +840,7 @@
         return record.wrapped;
       };
 
-      const multiError = (entry) => `${entry.label} 후킹 실패: Error: ${entry.label}여러 모듈이 일치함`;
+      const multiError = (entry) => `${entry.label} 연결 실패: Error: ${entry.label}에서 여러 모듈이 일치함`;
 
       const predicates = [...new Set(entries.map((entry) => entry.predicate))];
       const discover = (id, factory) => {
@@ -918,7 +918,7 @@
           try {
             value = receive(next);
           } catch (error) {
-            reportInjectionFailure(`네이티브 진입점 연결 실패:${name}：${error}`);
+            reportInjectionFailure(`네이티브 진입점 연결 실패: ${name}：${error}`);
           }
           schedule();
         };
@@ -983,7 +983,7 @@
     tooltip: "ChatGPT 모듈 패치를 확인하는 중입니다.",
     renderHtml: (ui) => `
       <div id="chatgpt-module-injection-container" class="checker-next-row">
-        <span>모듈 주입:<span id="chatgpt-injection-status" style="color:#bbbbbb;">확인 중</span>${ui.help("chatgpt-module-injection-tooltip")}</span>
+        <span>모듈 주입: <span id="chatgpt-injection-status" style="color:#bbbbbb;">확인 중</span>${ui.help("chatgpt-module-injection-tooltip")}</span>
         ${ui.toggleSwitch("chatgpt-module-injection")}
       </div>`,
   });
@@ -1074,7 +1074,7 @@
       if (!isChatgptMode) return;
       renderInjectionStatus();
       const view = readView();
-      if (view.error) reportFailure(`ChatGPT 런타임 모델 오류:${view.error}`);
+      if (view.error) reportFailure(`ChatGPT 런타임 모델 오류: ${view.error}`);
       selects ??= getModelSelects();
       if (!selects) return;
       const pageKey = location.pathname + location.search;
@@ -1230,7 +1230,7 @@
             catalog.modelConfigBySlug?.[slug] ||
             native.modelOptions(catalog).some((o) => o.slug === slug);
           if (known && !selected && !native.resolveModel(catalog, slug))
-            throw new Error("현재 모델 카탈로그에서 사용할 수 없는 모델입니다.");
+            throw new Error("현재 모델 목록에서 사용할 수 없는 모델");
           const model = {
             slug,
             thinkingEffort: explicitEffort
@@ -1362,7 +1362,7 @@
 
     bind(
       "useThreadModels",
-      "작업 모델 카탈로그 모듈",
+      "작업 모델 목록 모듈",
       (s) => s.includes('"model/list"') && s.includes("additionalAvailableModels"),
       (s) =>
         s.includes("additionalAvailableModels") && s.includes(".hostId") && s.includes(".enabled"),
@@ -1468,7 +1468,7 @@
       s.includes("internalOptions:") &&
       s.includes("workspaceModelPolicy:");
     hook(
-      "모델 카탈로그 모듈",
+      "모델 목록 모듈",
       parsesCatalog,
       (exports) => {
         bindFunctions(exports, {
@@ -1477,7 +1477,7 @@
         });
         wrapExport(
           exports,
-          "카탈로그 파싱",
+          "모델 목록 파싱",
           parsesCatalog,
           (fn) =>
             function (...args) {
@@ -1528,11 +1528,11 @@
           renderModelOptions(selects);
           void applyModelDetail({ origin: selects.origin.value });
         });
-        bindCustom(selects.model, "모델 slug 입력", (model) => {
+        bindCustom(selects.model, "모델 slug를 입력하세요.", (model) => {
           renderModelOptions(selects);
           if (model) void applyModelDetail({ model });
         });
-        bindCustom(selects.thinking, "추론 강도 입력", (effort) => {
+        bindCustom(selects.thinking, "추론 강도를 입력하세요.", (effort) => {
           void applyModelDetail({ thinkingEffort: effort || null });
         });
         renderModelControls(selects);
@@ -1637,7 +1637,7 @@
         let text;
         if (reference.model_dil_v2) {
           const markdown = native.fallbackMarkdown(reference);
-          if (typeof markdown !== "string") throw new Error("서식 있는 메시지의 Markdown을 아직 불러오지 못했습니다.");
+          if (typeof markdown !== "string") throw new Error("서식 있는 메시지의 Markdown이 아직 로드되지 않음");
           text = formatMessageMarkdown(
             { content: markdown, contentReferences: reference.source_content_references ?? [] },
             Object.values(reference.model_dil_v2.appData?.opGenui?.componentResults ?? {}).flatMap(
@@ -1707,7 +1707,7 @@
           return `「${sender}」\n${text}`;
         })
         .filter(Boolean);
-      if (!sections.length) throw new Error("대화에 복사할 본문이 없습니다.");
+      if (!sections.length) throw new Error("대화에 복사할 본문이 없음");
       return sections.join("\n\n========\n\n");
     };
 
@@ -1795,7 +1795,7 @@
         }
         flush();
       }
-      if (!sections.length) throw new Error("대화에 복사할 본문이 없습니다.");
+      if (!sections.length) throw new Error("대화에 복사할 본문이 없음");
       return sections.join("\n\n========\n\n");
     };
 
@@ -1833,7 +1833,7 @@
           favoriteSourceMessageIds?.findLast((itemId) => mapping?.[itemId]) ??
           assistantItem.latestMessageId ??
           assistantItem.messageId;
-        if (!mapping?.[id]) throw new Error("현재 턴의 메시지를 아직 불러오지 못했습니다.");
+        if (!mapping?.[id]) throw new Error("현재 턴의 메시지가 아직 로드되지 않음");
         return native
           .turnMessages({ mapping, current_node: id })
           .filter((m) => m.author.role === "assistant" || m.author.role === "tool")
@@ -2358,7 +2358,7 @@
 
   {
     const PASTE_KEY = "checker-next-chatgpt-paste-mode";
-    const PASTE_MODES = { auto: "텍스트 우선", text: "텍스트만", file: "첨부파일만", native: "기존 방식" };
+    const PASTE_MODES = { auto: "텍스트 우선", text: "텍스트만", file: "첨부파일만", native: "기본 방식" };
     const stored = localStorage.getItem(PASTE_KEY);
     let pasteMode = Object.hasOwn(PASTE_MODES, stored) ? stored : "auto";
 
@@ -2371,7 +2371,7 @@
       active: (page) =>
         (page === "chat" || page === "home") &&
         pasteMode !== "native" &&
-        `붙여넣기 방식:${PASTE_MODES[pasteMode]}`,
+        `붙여넣기 방식: ${PASTE_MODES[pasteMode]}`,
       row: {
         html: (ui) => `
           <div id="chatgpt-paste-mode-container" class="checker-next-row">
@@ -2385,7 +2385,7 @@
         bind(ui) {
           ui.setTooltip(
             byId("chatgpt-paste-mode-tooltip"),
-            "텍스트 우선: 모델의 길이 제한을 초과할 때만 첨부파일로 전환합니다.\n텍스트만: 길이에 관계없이 텍스트로 붙여넣습니다.\n첨부파일만: 붙여넣은 텍스트를 모두 첨부파일로 업로드합니다.\n기존 방식: 글자 수에 따라 첨부파일로 전환할지 자동으로 결정합니다.",
+            "텍스트 우선: 모델 입력 한도를 넘을 때만 첨부파일로 전환합니다.\n텍스트만: 길이에 관계없이 항상 텍스트로 붙여넣습니다.\n첨부파일만: 붙여넣은 텍스트를 항상 첨부파일로 업로드합니다.\n기본 방식: 글자 수에 따라 첨부파일 전환 여부를 자동으로 결정합니다.",
           );
           if (!isChatgptMode) return;
           const select = byId("chatgpt-paste-mode-select");
@@ -2749,9 +2749,9 @@
       if (time === null && !model && !effort) return null;
       const title = [
         time === null ? null : formatAbsoluteTime(time),
-        model ? `응답 모델:${model}` : null,
-        requested && requested !== model ? `요청 모델:${requested}` : null,
-        effort ? `추론 강도:${effort}` : null,
+        model ? `응답 모델: ${model}` : null,
+        requested && requested !== model ? `요청 모델: ${requested}` : null,
+        effort ? `추론 강도: ${effort}` : null,
       ]
         .filter(Boolean)
         .join("\n");
@@ -3345,10 +3345,10 @@
 
     defineToggleFeature({
       id: "chatgpt-selection-popover",
-      label: "텍스트 선택 팝오버 비활성화",
+      label: "텍스트 선택 메뉴 숨기기",
       key: POPOVER_KEY,
       defaultValue: false,
-      tooltip: "텍스트 선택 및 편집 시 표시되는 팝오버 메뉴를 숨깁니다.",
+      tooltip: "텍스트를 선택하거나 편집할 때 나타나는 플로팅 메뉴를 숨깁니다.",
       onChange(disabled) {
         if (styleEl) styleEl.media = disabled ? "all" : "not all";
       },
@@ -3429,16 +3429,16 @@
 
     defineFeature({
       itemKey: "plan",
-      active: () => fakePlanEnabled && `플랜 표시:${fakePlan}`,
+      active: () => fakePlanEnabled && `플랜 표시: ${fakePlan}`,
       onPanelOpen: renderFakePlanControls,
       row: {
         html: (ui) => `
           <div id="chatgpt-fake-plan-container" class="checker-next-row">
-            <span>플랜 표시 <select id="chatgpt-fake-plan-select" class="checker-next-select" style="width:140px;"><option value="" disabled>불러오는 중…</option></select>${ui.help("chatgpt-fake-plan-tooltip", "margin-right:2px;")}</span>
+            <span>플랜 <select id="chatgpt-fake-plan-select" class="checker-next-select" style="width:140px;"><option value="" disabled>불러오는 중…</option></select>${ui.help("chatgpt-fake-plan-tooltip", "margin-right:2px;")}</span>
             ${ui.toggleSwitch("chatgpt-fake-plan")}
           </div>`,
         bind(ui) {
-          ui.setTooltip(byId("chatgpt-fake-plan-tooltip"), "기능 오작동이 발생할 수 있지만 모델 목록에는 영향을 주지 않습니다.");
+          ui.setTooltip(byId("chatgpt-fake-plan-tooltip"), "표시되는 플랜만 바꾸며 모델 목록에는 영향을 주지 않습니다. 일부 기능이 오작동할 수 있습니다.");
           if (!isChatgptMode) return;
           const select = byId("chatgpt-fake-plan-select");
           const toggle = byId("chatgpt-fake-plan-toggle");
@@ -3527,7 +3527,7 @@
     deep_research: ["deep-research", "심층 리서치", 30 * 86_400_000],
     image_gen: ["image-gen", "이미지 생성", 86_400_000],
     file_upload: ["file-upload", "파일 업로드", 3 * 3_600_000],
-    paste_text_to_file: ["paste-text-to-file", "붙여넣은 텍스트를 파일로", 3 * 3_600_000],
+    paste_text_to_file: ["paste-text-to-file", "텍스트 파일 변환", 3 * 3_600_000],
   };
   const POW_LEVELS = [
     [2, "#F44336", "#d32f2f", "#ff6b6b", "(위험)"],
@@ -3727,7 +3727,7 @@
       for (const [idx, win] of metrics.codexWindows.entries()) {
         const row = document.createElement("div");
         if (idx > 0) row.style.marginTop = "8px";
-        row.innerHTML = `<div class="codex-window-head"><span>사용:<span class="codex-window-usage"></span></span><span><i class="codex-window-label"></i></span></div><div class="codex-window-track"><div class="codex-window-progress-bar"></div></div>초기화 시간:<span class="codex-window-reset-time">...</span>`;
+        row.innerHTML = `<div class="codex-window-head"><span>사용: <span class="codex-window-usage"></span></span><span><i class="codex-window-label"></i></span></div><div class="codex-window-track"><div class="codex-window-progress-bar"></div></div>초기화 시간: <span class="codex-window-reset-time">...</span>`;
         row.querySelector(".codex-window-usage").innerText =
           win.usedPercent == null ? "..." : `${win.usedPercent}%`;
         row.querySelector(".codex-window-label").innerText = win.label;
@@ -3757,7 +3757,7 @@
       const available = metrics.codexResetCredits ?? [];
       resetCount.innerText = `${metrics.codexResetCount ?? available.length}회`;
       resetExp.innerText = available
-        .map((c, i) => `제${i + 1}회 만료:${formatAbsoluteTime(c.expires_at) || "..."}`)
+        .map((c, i) => `#${i + 1} 만료: ${formatAbsoluteTime(c.expires_at) || "..."}`)
         .join("\n");
       resetLink.style.display = !available.length && metrics.codexResetCount > 0 ? "block" : "none";
       resetBox.style.display = "block";
@@ -3980,21 +3980,21 @@
           : null;
 
     let [label, color] = ["미완료", "#bbbbbb"];
-    if (errors.length) [label, color] = ["주입 실패", "#ff6b6b"];
-    else if (refreshNote) [label, color] = ["새로고침 후 적용", "#ffd700"];
-    else if (!enabled) [label, color] = ["주입 비활성", "#bbbbbb"];
+    if (errors.length) [label, color] = ["실패", "#ff6b6b"];
+    else if (refreshNote) [label, color] = ["새로고침 필요", "#ffd700"];
+    else if (!enabled) [label, color] = ["꺼짐", "#bbbbbb"];
     else if (loading) [label, color] = ["불러오는 중", "#bbbbbb"];
     else if (moduleState?.delivered && !pending.length)
-      [label, color] = [unseen.length ? "준비 완료" : "주입 성공", "#98fb98"];
+      [label, color] = [unseen.length ? "준비 완료" : "성공", "#98fb98"];
 
     const notes = [...errors];
     if (refreshNote) notes.push(refreshNote);
-    if (label === "주입 비활성") notes.push("모듈 주입이 비활성화되어 있습니다.");
+    if (label === "꺼짐") notes.push("모듈 주입이 비활성화되어 있습니다.");
     if (injectionStarted) {
       if (loading) notes.push("페이지 모듈을 불러오는 중입니다.");
       if (pending.length) notes.push(`연결 대기:\n${pending.map((p) => `• ${p}`).join("\n")}`);
       if (unseen.length) notes.push(`컴포넌트 일치 대기:\n${unseen.map((p) => `• ${p}`).join("\n")}`);
-      if (label === "주입 성공") notes.push(`현재 페이지에 주입됨:\n${items}`);
+      if (label === "성공") notes.push(`현재 페이지에 주입됨:\n${items}`);
     }
     statusEl.innerText = label;
     statusEl.style.color = color;
@@ -4078,12 +4078,12 @@
 
   const STATIC_TOOLTIPS = {
     "difficulty-tooltip":
-      "값이 클수록 ChatGPT가 해당 IP의 위험을 낮게 평가한다는 의미입니다. 숫자를 클릭하면 16진수와 10진수 표시를 전환합니다.",
+      "값이 클수록 ChatGPT가 현재 IP의 위험도를 낮게 본다는 뜻입니다. 숫자를 클릭하면 16진수와 10진수 표시를 전환합니다.",
     "codex-tooltip":
-      "처음 사용한 시점부터 시간이 계산됩니다. 일반 한도는 Codex, Work 등에 사용되며 ChatPass 한도는 다른 앱의 사용 승인에 사용됩니다.",
-    "codex-credits-tooltip": "별도로 구매한 크레딧으로 Codex 작업에 사용할 수 있습니다.",
+      "첫 사용 시점부터 주기가 시작됩니다. 일반 한도는 Codex, Work 등에 쓰이며, ChatPass 한도는 연결된 외부 앱에서 사용됩니다.",
+    "codex-credits-tooltip": "별도로 구매한 크레딧으로, Codex 작업에 사용할 수 있습니다.",
     "features-tooltip": "페이지를 새로고침하면 적용됩니다.",
-    "chatgpt-runtime-model-tooltip": "임의로 변경하면 위험 관리가 작동할 수 있습니다.",
+    "chatgpt-runtime-model-tooltip": "임의로 변경하면 보안 제한이 걸릴 수 있습니다.",
   };
 
   function mountPanel() {
@@ -4109,7 +4109,7 @@
     const quotaHtml = Object.values(FEATURE_LIMITS)
       .map(
         ([id, title]) =>
-          `<div id="${id}-section" class="checker-next-section" style="display:none"><div class="checker-next-section checker-next-title"><strong>${title}</strong></div>남은 횟수:<span id="${id}-usage">...</span><br>초기화 시간:<span id="${id}-reset-time">...</span></div>`,
+          `<div id="${id}-section" class="checker-next-section" style="display:none"><div class="checker-next-section checker-next-title"><strong>${title}</strong></div>남은 횟수: <span id="${id}-usage">...</span><br>초기화 시간: <span id="${id}-reset-time">...</span></div>`,
       )
       .join("");
 
@@ -4119,10 +4119,10 @@
       <style>${PANEL_CSS}</style>
       <div id="pow-section">
         <div class="checker-next-title"><strong>ChatGPT</strong></div>
-        PoW 난이도:<button type="button" id="difficulty" aria-describedby="checker-next-tooltip-box">...</button><span id="difficulty-level" style="margin-left:3px"></span>${ui.help("difficulty-tooltip")}<br>
-        <span id="persona-container" style="display:block">사용자 유형:<span id="persona">...</span></span>
-        <span id="user-region-container" style="display:block">사용자 지역:<span id="user-region">...</span></span>
-        <span id="locale-info-container" style="display:block">시간대/언어:<span id="locale-info">...</span></span>
+        PoW 난이도: <button type="button" id="difficulty" aria-describedby="checker-next-tooltip-box">...</button><span id="difficulty-level" style="margin-left:3px"></span>${ui.help("difficulty-tooltip")}<br>
+        <span id="persona-container" style="display:block">사용자 유형: <span id="persona">...</span></span>
+        <span id="user-region-container" style="display:block">사용자 지역: <span id="user-region">...</span></span>
+        <span id="locale-info-container" style="display:block">시간대/언어: <span id="locale-info">...</span></span>
       </div>
       <div id="chatgpt-runtime-model-section" class="checker-next-section">
         <div style="margin-bottom:4px;"><strong>모델</strong>${ui.help("chatgpt-runtime-model-tooltip")}</div>
@@ -4138,18 +4138,18 @@
       </div>${quotaHtml}
       <div id="memory-section" class="checker-next-section" style="display:none">
         <div class="checker-next-section checker-next-title"><strong>모델 메모리</strong></div>
-        메모리 용량:<span id="memory-usage">...</span>
+        메모리 용량: <span id="memory-usage">...</span>
       </div>
       <div id="codex-section" class="checker-next-section" style="display:none">
         <div class="codex-section-title" style="margin-bottom:8px;"><strong>Codex</strong>${ui.help("codex-tooltip")}</div>
         <div id="codex-windows-container"></div>
         <div id="codex-credits-container" class="checker-next-section" style="display:none;">
           <div class="checker-next-title"><strong>크레딧</strong>${ui.help("codex-credits-tooltip")}</div>
-          남은 크레딧:<span id="codex-credits-value">...</span>
+          남은 크레딧: <span id="codex-credits-value">...</span>
         </div>
         <div id="codex-reset-credits-container" class="checker-next-section" style="display:none;">
           <div class="checker-next-title"><strong>초기화 기회</strong></div>
-          사용 가능 횟수:<span id="codex-reset-credits-count">...</span>
+          사용 가능 횟수: <span id="codex-reset-credits-count">...</span>
           <div id="codex-reset-credits-expirations" style="margin-top:2px;white-space:pre-line;"></div>
           <a id="codex-reset-credits-link" href="${isCodexMode ? "/#settings/Usage" : "#settings/Usage"}" style="display:none;margin-top:2px;">만료 시간 보기</a>
         </div>

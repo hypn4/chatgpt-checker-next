@@ -5,7 +5,7 @@ This fork follows `zetaloop/chatgpt-checker-next` as a read-only upstream and pu
 ## Repository ownership boundaries
 
 - `chatgpt-checker-next.user.js` and other upstream application files are upstream-owned. Do not edit them for localization.
-- `README.md`, `README.ko.md`, `locales/`, `.localization/`, `dist/`, `.github/workflows/`, and `AGENTS.md` are fork-owned localization assets.
+- `README.md`, `locales/`, `.localization/`, `dist/`, `.github/workflows/`, and `AGENTS.md` are fork-owned localization assets.
 - Never push to the `upstream` remote and never open a pull request against `zetaloop/chatgpt-checker-next`.
 - All pushes and pull requests must target `hypn4/chatgpt-checker-next` only.
 
