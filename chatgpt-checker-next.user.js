@@ -4,7 +4,7 @@
 // @homepage     https://github.com/zetaloop/chatgpt-checker-next
 // @author       zetaloop
 // @icon         data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+PHBhdGggZmlsbD0iIzJjM2U1MCIgZD0iTTMyIDJDMTUuNDMyIDIgMiAxNS40MzIgMiAzMnMxMy40MzIgMzAgMzAgMzAgMzAtMTMuNDMyIDMwLTMwUzQ4LjU2OCAyIDMyIDJ6bTAgNTRjLTEzLjIzMyAwLTI0LTEwLjc2Ny0yNC0yNFMxOC43NjcgOCAzMiA4czI0IDEwLjc2NyAyNCAyNFM0NS4yMzMgNTYgMzIgNTZ6Ii8+PHBhdGggZmlsbD0iIzNkYzJmZiIgZD0iTTMyIDEyYy0xMS4wNDYgMC0yMCA4Ljk1NC0yMCAyMHM4Ljk1NCAyMCAyMCAyMCAyMC04Ljk1NCAyMC0yMFM0My4wNDYgMTIgMzIgMTJ6bTAgMzZjLTguODM3IDAtMTYtNy4xNjMtMTYtMTZzNy4xNjMtMTYgMTYtMTYgMTYgNy4xNjMgMTYgMTZTNDAuODM3IDQ4IDMyIDQ4eiIvPjxwYXRoIGZpbGw9IiMwMGZmN2YiIGQ9Ik0zMiAyMGMtNi42MjcgMC0xMiA1LjM3My0xMiAxMnM1LjM3MyAxMiAxMiAxMiAxMi01LjM3MyAxMi0xMlMzOC42MjcgMjAgMzIgMjB6bTAgMjBjLTQuNDE4IDAtOC0zLjU4Mi04LThzMy41ODItOCA4LTggOCAzLjU4MiA4IDgtMy41ODIgOC04IDh6Ii8+PGNpcmNsZSBmaWxsPSIjZmZmIiBjeD0iMzIiIGN5PSIzMiIgcj0iNCIvPjwvc3ZnPg==
-// @version      6.0.0
+// @version      6.1.0
 // @description  查看 ChatGPT 和 Codex 的账号、用量与服务信息。
 // @match        *://chatgpt.com/*
 // @grant        GM_addElement
@@ -71,7 +71,6 @@
 
   const wrappedComponents = new WeakSet();
   let enabledEntries = new Set();
-  let enabledRules = new Set();
   let runtimeRequire = null;
   let environmentState = null;
   let injectionStarted = false;
@@ -154,12 +153,8 @@
 
   const syncEnabledEntries = () => {
     const pages = ALL_PAGES.map((page) => [page, getActiveItems(page)]);
-    const check = (use) => !use || pages.some(([page, items]) => Boolean(use(items, page)));
-    enabledEntries = new Set(entries.filter((e) => check(e.use)));
-    enabledRules = new Set(
-      entries.flatMap((e) =>
-        enabledEntries.has(e) && e.rules ? e.rules.filter((r) => check(r.use)) : [],
-      ),
+    enabledEntries = new Set(
+      entries.filter((e) => !e.use || pages.some(([page, items]) => e.use(items, page))),
     );
   };
 
@@ -203,6 +198,11 @@
     if (items.length !== 1) throw new Error(`${label}匹配到 ${items.length} 个结果`);
     return items[0];
   };
+
+  const singleRef = (source, pattern, label) =>
+    single([...new Set(Array.from(source.matchAll(pattern), (m) => m[1]))], label);
+
+  const directCalls = (source) => source.replace(/\(0,([\w$]+\.[\w$]+)\)(?=\()/g, "$1");
 
   const readExports = (exportsObject) => {
     const pairs = [];
@@ -264,8 +264,11 @@
 
   const imported = (source, reference, label) => {
     const [ns, key] = reference.split(".");
-    const pattern = new RegExp(`(?<![\\w$])${RegExp.escape(ns)}=[\\w$]+\\("([^"]+)"\\)`, "g");
-    return [single([...source.matchAll(pattern)], label)[1], key];
+    const pattern = new RegExp(
+      `(?<![\\w$.])${RegExp.escape(ns)}=(?:\\((?:[\\w$]+\\("[^"]+"\\),)+)?[\\w$]+\\("([^"]+)"\\)`,
+      "g",
+    );
+    return [singleRef(source, pattern, label), key];
   };
 
   const bindModuleRef = (name, [moduleId, exportKey]) => {
@@ -288,8 +291,11 @@
   const hook = (label, predicate, onExports, options = {}) =>
     registerEntry({ ...options, label, predicate, onExports });
 
+  const read = (label, predicate, onExports, options) =>
+    hook(label, predicate, onExports, { ...options, readOnly: true });
+
   const bind = (name, label, predicate, select, options = {}) =>
-    hook(
+    read(
       label,
       predicate,
       (exportsObject) => {
@@ -303,9 +309,11 @@
     );
 
   const bindFunctions = (exports, selectors) => {
+    const functions = {};
     for (const [name, select] of Object.entries(selectors)) {
-      native[name] = findExport(exports, name, matchFunction(select))[1];
+      functions[name] = findExport(exports, name, matchFunction(select))[1];
     }
+    Object.assign(native, functions);
   };
 
   const wrap = (label, predicate, select, createWrapper, options = {}) =>
@@ -319,8 +327,8 @@
   const wrapComponent = (label, predicate, rules, options = {}) => {
     const pairs = typeof rules[0] === "function" ? [rules] : rules;
     const entry = registerEntry({ ...options, label, predicate, rules: [] });
-    for (const [matchComponent, createWrapper, use] of pairs) {
-      entry.rules.push({ matchComponent, createWrapper, use, wrappers: new WeakMap() });
+    for (const [matchComponent, createWrapper] of pairs) {
+      entry.rules.push({ matchComponent, createWrapper, wrappers: new WeakMap() });
     }
     return entry;
   };
@@ -361,9 +369,8 @@
     let source;
     let current = type;
     for (const entry of record.entries) {
-      if (!entry.rules || entry.multi) continue;
+      if (!entry.rules || entry.multi || !isEntryEnabled(entry)) continue;
       for (const rule of entry.rules) {
-        if (!enabledRules.has(rule)) continue;
         source ??= Function.prototype.toString.call(type);
         if (rule.matchComponent(source, type)) {
           let wrapped = rule.wrappers.get(current);
@@ -444,11 +451,8 @@
   const isUserMessage = (s) =>
     s.includes('"user-message"') && /sentAtMs:[\w$]+\.sentAtMs\b/.test(s);
   const isMessageActions = (s) => s.includes("assistantItem:") && s.includes("copyText:");
-  const isTurnView = (s) =>
-    s.includes("favoriteSourceMessageIds:") &&
-    s.includes(".messageIds") &&
-    s.includes("imageItems:");
-  const isMessageModule = (s) => s.includes("getCopyHtml") && s.includes("sourcesAction:");
+  const isTurnView = (s) => s.includes("favoriteSourceMessageIds:") && s.includes(".messageIds");
+  const userMessageModule = (s) => s.includes("copyContentRef:") && isUserMessage(s);
 
   hook(
     "国际化状态模块",
@@ -464,8 +468,7 @@
     registerNative,
   );
 
-  const readsScope = (s) =>
-    s.includes(".useMemo)") && s.includes(".chain=") && s.includes(".value=");
+  const readsScope = (s) => s.includes(".chain=") && s.includes(".value=");
   wrap(
     "状态作用域模块",
     readsScope,
@@ -478,7 +481,8 @@
         } else if (
           scope.scope.__scopeBrand === "ComposerScope" &&
           scope.value.kind === "new" &&
-          scope.value.entrypoint === "home"
+          scope.value.entrypoint === "home" &&
+          native.routeScope
         ) {
           const route = scope.getOwnValue(native.routeScope);
           if (
@@ -499,10 +503,11 @@
     ["routeScope", "RouteScope"],
     ["composerScope", "ComposerScope"],
   ]) {
+    const label = JSON.stringify(brand);
     bind(
       name,
       brand,
-      (s) => s.includes(`)("${brand}",`),
+      (s) => s.includes(label),
       (v) => v?.__scopeBrand === brand,
       { raw: true },
     );
@@ -521,38 +526,51 @@
     },
   );
 
-  const isTurnsRender = (s) =>
-    s.includes("context_truncation_continuation:") && s.includes("getRenderTelemetry:");
-  hook(
-    "会话内容模块",
-    (s) => isTurnsRender(s) && s.includes("isStreaming:(0,"),
-    (exportsObject, source) => {
-      const [, render] = findExport(exportsObject, "会话内容接口", matchFunction(isTurnsRender));
-      native.turns = render;
-      const fnSource = render.toString();
-      const fieldPattern = (field) => {
-        const v = single([...fnSource.matchAll(new RegExp(`${field}:([\\w$]+)`, "g"))], field)[1];
-        return new RegExp(`(?<![\\w$.])${RegExp.escape(v)}=[\\w$]+\\(([\\w$]+\\.[\\w$]+),`, "g");
-      };
-      for (const [name, pattern] of [
-        ["currentNode", fieldPattern("current_node")],
-        ["mapping", fieldPattern("mapping")],
-        ["status", /isStreaming:\(0,[\w$.]+\)\([\w$]+\(([\w$]+\.[\w$]+),[\w$]+\)\)/g],
-      ]) {
-        bindModuleRef(
-          name,
-          imported(source, single([...fnSource.matchAll(pattern)], name)[1], name),
-        );
-      }
+  const turnState = (s) => s.includes('"branch"') && s.includes(".renderedTurns");
+  const branchState = read(
+    "会话分支状态",
+    turnState,
+    (exports, source) => {
+      const branch = singleRef(source, /([\w$]+)=[\w$]+\("branch"[,)]/g, "完整分支");
+      native.turns = findExportBySymbol(exports, parseExports(source), branch, "完整分支导出");
     },
-    {
-      page: "chat",
-      use: (items) => items.copy || items.raw || items.details || items.info || items.approval,
-      provides: ["turns", "currentNode", "mapping", "status"],
-    },
+    { page: "chat", use: (items) => !items.details && items.copy, provides: ["turns"] },
   );
 
-  hook(
+  for (const [name, field, use] of [
+    ["currentNode", "current_node", (items) => items.details && items.copy],
+    ["mapping", "mapping", (items) => items.raw || items.details || items.info],
+  ]) {
+    read(
+      `会话状态 ${field}`,
+      turnState,
+      (_, source) => {
+        const value = singleRef(source, new RegExp(`${field}:([\\w$]+)`, "g"), field);
+        const selector = new RegExp(
+          `(?<![\\w$.])${RegExp.escape(value)}=[\\w$]+\\(([\\w$]+\\.[\\w$]+),`,
+          "g",
+        );
+        bindModuleRef(name, imported(source, singleRef(source, selector, field), field));
+      },
+      { page: "chat", use, provides: [name] },
+    );
+  }
+
+  read(
+    "会话响应状态",
+    turnState,
+    (_, source) => {
+      const status = singleRef(
+        directCalls(source),
+        /isStreaming:[\w$.]+\([\w$]+\(([\w$]+\.[\w$]+),/g,
+        "响应状态",
+      );
+      bindModuleRef("status", imported(source, status, "响应状态导入"));
+    },
+    { page: "chat", use: (items) => items.approval, provides: ["status"] },
+  );
+
+  read(
     "会话标识模块",
     (s) => s.includes("serverConversationIds:") && s.includes('"missing_last_completion"'),
     (exportsObject, source) => {
@@ -577,6 +595,13 @@
       provides: ["serverId"],
     },
   );
+
+  const dotRoom = registerEntry({
+    label: "Dot 消息入口",
+    predicate: (s) => s.includes(".DotConversationRoute") && s.includes("MessagingRoomView"),
+    page: "dot",
+    lazy: "MessagingRoomView",
+  });
 
   function installModuleInjection() {
     injectionStarted = true;
@@ -615,6 +640,8 @@
         }
       };
 
+      const needsBinding = (entry) => entry.onExports || entry.imports || entry.lazy;
+      const needsFactory = (entry) => entry.rules || needsBinding(entry);
       const inspect = () => {
         const ids =
           router?.state.matches.map(({ route }) => route.id) ??
@@ -634,28 +661,28 @@
           (e) => (e.page === undefined || e.page === page) && (!e.use || e.use(items, page)),
         );
         const pending = ids.filter((id) => !routeModules?.[id]);
-        const loading = pendingLoads > 0 && activeEntries.some((e) => e.id === undefined);
-        if (pending.length || loading) {
-          return { delivered: false, pending, loading, errors: [], refresh: [] };
-        }
+        if (pending.length)
+          return { delivered: false, pending, loading: pendingLoads > 0, errors: [], refresh: [] };
         const errors = [];
         const refresh = [];
         const unseen = [];
         for (const entry of activeEntries) {
+          if (entry.after && !entry.after.applied) continue;
           const feature = entry.use?.(items, page);
           const prefix = feature ? `${feature}：` : "";
           if (entry.error) errors.push(prefix + entry.error);
           else if (entry.id === undefined) errors.push(`${prefix}${entry.label}匹配到 0 个结果`);
           else if (entry.needsRefresh) refresh.push(feature || entry.label);
-          else if (((entry.onExports || entry.imports) && !entry.applied) || entry.pendingImports)
+          else if (entry.loadError)
+            pending.push(`${entry.label}（路由资源加载失败：${entry.loadError}）`);
+          else if ((needsBinding(entry) && !entry.applied) || entry.pendingImports)
             pending.push(prefix + entry.label);
-          else if (entry.rules?.some((rule) => (!rule.use || rule.use(items, page)) && !rule.seen))
-            unseen.push(prefix + entry.label);
+          else if (entry.rules?.some((rule) => !rule.seen)) unseen.push(prefix + entry.label);
         }
         return {
           delivered: true,
           pending,
-          loading: false,
+          loading: activeEntries.some((e) => e.loading),
           errors,
           refresh: [...new Set(refresh)],
           unseen,
@@ -679,13 +706,45 @@
         renderInjectionStatus();
       }
 
-      const needsFactory = (entry) => entry.onExports || entry.rules || entry.imports;
       const failed = (entry, error) => {
         entry.error = `${entry.label}挂接失败：${error}`;
         schedule();
       };
 
+      const applyExports = (entry, exports, source) => {
+        if (!entry.onExports || entry.error) return;
+        try {
+          entry.onExports(exports, source);
+          entry.applied = true;
+        } catch (error) {
+          failed(entry, error);
+        }
+      };
+
+      const observeLoader = (entry, component) => {
+        const prefetch = (...args) => {
+          const promise = component.prefetch(...args);
+          entry.loadError = undefined;
+          entry.loading = true;
+          schedule();
+          // 原生 prefetch 会吸收加载异常，完成后由组件自身确认结果。
+          const settle = () => {
+            entry.loading = false;
+            entry.applied = component.isLoaded();
+            entry.error = entry.applied ? undefined : `${entry.label}加载失败`;
+            schedule();
+          };
+          promise.then(settle, settle);
+          return promise;
+        };
+        return new Proxy(component, {
+          get: (target, key, receiver) =>
+            key === "prefetch" ? prefetch : Reflect.get(target, key, receiver),
+        });
+      };
+
       const createRecordRequire = (record, active, source) => {
+        const loader = active.find((entry) => entry.lazy);
         const imports = new Map();
         for (const entry of active) {
           if (!entry.imports) continue;
@@ -693,7 +752,8 @@
             const changes = entry.imports(source);
             entry.pendingImports = changes.length;
             for (const [ref, descriptor] of changes) {
-              const [id, key] = imported(source, ref, entry.label);
+              const [id, key] = Array.isArray(ref) ? ref : imported(source, ref, entry.label);
+              if (id === undefined) throw new Error("未找到依赖模块");
               const list = imports.get(id) ?? [];
               imports.set(id, list);
               list.push({ key, descriptor, entry });
@@ -703,14 +763,29 @@
           }
         }
         const views = new Map();
+        const loadChunk = (...args) => {
+          const promise = require.e(...args);
+          promise.catch((error) => {
+            reportOperationFailure("加载路由资源", error);
+            if (!loader.applied && !loader.loading) {
+              loader.loadError = error;
+              schedule();
+            }
+          });
+          return promise;
+        };
         return new Proxy(configurableRequire, {
+          get: (target, key, receiver) =>
+            loader && key === "e" ? loadChunk : Reflect.get(target, key, receiver),
           apply(target, receiver, args) {
             const ns = Reflect.apply(target, receiver, args);
             const id = args[0];
             if (views.has(id)) return views.get(id);
             const rules = record.componentHooks && isElementFactoryHost(ns);
-            if (!rules && !imports.has(id)) return ns;
+            const component = loader && ns?.[loader.lazy];
+            if (!rules && !component && !imports.has(id)) return ns;
             const view = Object.create(ns);
+            if (component) defineValue(view, loader.lazy, observeLoader(loader, component));
             if (rules) {
               for (const key of ["jsx", "jsxs", "createElement"]) {
                 const raw = ns[key];
@@ -722,8 +797,14 @@
             }
             for (const { key, descriptor, entry } of imports.get(id) ?? []) {
               try {
-                if (!Object.hasOwn(ns, key)) throw new Error(`原生导出未找到：${key}`);
-                Object.defineProperty(view, key, descriptor(ns[key]));
+                const keys =
+                  typeof key === "function"
+                    ? findExport(ns, entry.label, matchFunction(key))[0]
+                    : [key];
+                for (const name of keys) {
+                  if (!Object.hasOwn(ns, name)) throw new Error(`原生导出未找到：${name}`);
+                  Object.defineProperty(view, name, descriptor(ns[name]));
+                }
                 if (!--entry.pendingImports && !entry.onExports) entry.applied = true;
                 schedule();
               } catch (error) {
@@ -742,7 +823,7 @@
           record.componentHooks = active.some((e) => e.rules);
           const source = record.factory.toString();
           const req =
-            record.componentHooks || active.some((e) => e.imports)
+            record.componentHooks || active.some((e) => e.imports || e.lazy)
               ? createRecordRequire(record, active, source)
               : configurableRequire;
           const result = record.factory.call(this, module, exports, req);
@@ -752,15 +833,7 @@
                 defineGetter(module.exports, key, () => resolveRecordComponent(record, val));
             }
           }
-          for (const entry of active) {
-            if (!entry.onExports || entry.error) continue;
-            try {
-              entry.onExports(module.exports, source);
-              entry.applied = true;
-            } catch (error) {
-              failed(entry, error);
-            }
-          }
+          for (const entry of active) applyExports(entry, module.exports, source);
           schedule();
           return result;
         };
@@ -769,17 +842,20 @@
 
       const multiError = (entry) => `${entry.label}挂接失败：Error: ${entry.label}匹配到多个模块`;
 
+      const predicates = [...new Set(entries.map((entry) => entry.predicate))];
       const discover = (id, factory) => {
         if (registry.get(id)?.factory === factory) return rawModules[id];
         const source = factory.toString();
-        const matched = entries.filter((e) => e.predicate(source));
-        if (!matched.length) return factory;
+        const matches = predicates.filter((predicate) => predicate(source));
+        if (!matches.length) return factory;
+        const matched = entries.filter((entry) => matches.includes(entry.predicate));
         const record = { factory, entries: matched, components: new WeakMap(), schedule };
         registry.set(id, record);
         let needsIntercept = false;
         for (const entry of matched) {
           if (entry.id === undefined) entry.id = id;
-          else if (entry.id !== id) {
+          // JSX 调用方可以有多个，组件包装按实际函数复用。
+          else if (entry.id !== id && (!entry.rules || needsBinding(entry))) {
             entry.multi = true;
             if (isEntryEnabled(entry)) entry.error = multiError(entry);
           }
@@ -791,14 +867,11 @@
       };
 
       refreshModuleState = () => {
-        const previous = enabledRules;
+        const previous = enabledEntries;
         syncEnabledEntries();
+        for (const entry of entries) entry.needsRefresh = false;
         for (const [id, record] of registry) {
-          if (
-            record.entries.some((e) =>
-              e.rules?.some((r) => previous.has(r) !== enabledRules.has(r)),
-            )
-          ) {
+          if (record.entries.some((e) => e.rules && previous.has(e) !== isEntryEnabled(e))) {
             record.components = new WeakMap();
           }
           const cached = Object.hasOwn(require.c, id);
@@ -806,12 +879,12 @@
           for (const entry of record.entries) {
             const active = isEntryEnabled(entry) && needsFactory(entry);
             if (active && entry.multi) entry.error = multiError(entry);
-            if (!active || entry.multi) {
-              entry.needsRefresh = false;
-              continue;
-            }
+            if (!active || entry.multi) continue;
             enabled = true;
-            entry.needsRefresh = cached && (entry.rules ? !record.componentHooks : !entry.applied);
+            if (cached && entry.readOnly && !entry.applied)
+              applyExports(entry, require.c[id].exports, record.factory.toString());
+            entry.needsRefresh ||=
+              cached && !entry.lazy && (entry.rules ? !record.componentHooks : !entry.applied);
           }
           if (!cached) rawModules[id] = enabled ? wrapFactory(record) : record.factory;
         }
@@ -1197,78 +1270,84 @@
       }
     };
 
-    const modelPicker = (s) =>
-      [...s.matchAll(/\{([^{}]*\bonThinkingEffortChange:[^{}]*)\}=[\w$]+/g)].some(([, props]) =>
-        ["models:", "selectedModel:", "onModelChange:", "isTppConversation:"].every((p) =>
-          props.includes(p),
-        ),
+    const observeModel = (fn, ready, Observer) =>
+      observeComponent(fn, (props) =>
+        native.useScope && native.routeScope && ready() ? el(Observer, props) : null,
       );
+
+    const modelPicker = (s) =>
+      s.includes("onThinkingEffortChange:") &&
+      s.includes("selectedModel:") &&
+      s.includes("onModelChange:");
     wrap("模型控件模块", modelPicker, modelPicker, (fn) =>
-      observeComponent(fn, (props) => {
-        const scope = native.useScope(native.composerScope);
-        const models = native.useMemo(() => {
-          const catalog = new Map();
-          for (const [slug, m] of Object.entries(props.models?.modelConfigBySlug ?? {})) {
-            catalog.set(slug, {
-              slug,
-              title: m.title ?? slug,
-              thinkingEfforts: (m.thinkingEfforts ?? []).map((e) => e.thinking_effort),
-            });
-          }
-          for (const opt of native.modelOptions(props.models)) {
-            let m = catalog.get(opt.slug);
-            if (!m) {
-              catalog.set(
-                opt.slug,
-                (m = {
-                  slug: opt.slug,
-                  title: opt.modelTitle ?? opt.title ?? opt.slug,
-                  thinkingEfforts: [],
-                }),
-              );
+      observeModel(
+        fn,
+        () => native.composerScope && native.modelOptions && native.resolveModel,
+        (props) => {
+          const scope = native.useScope(native.composerScope);
+          const models = native.useMemo(() => {
+            const catalog = new Map();
+            for (const [slug, m] of Object.entries(props.models?.modelConfigBySlug ?? {})) {
+              catalog.set(slug, {
+                slug,
+                title: m.title ?? slug,
+                thinkingEfforts: (m.thinkingEfforts ?? []).map((e) => e.thinking_effort),
+              });
             }
-            if (opt.thinkingEffort != null && !m.thinkingEfforts.includes(opt.thinkingEffort)) {
-              m.thinkingEfforts.push(opt.thinkingEffort);
+            for (const opt of native.modelOptions(props.models)) {
+              let m = catalog.get(opt.slug);
+              if (!m) {
+                catalog.set(
+                  opt.slug,
+                  (m = {
+                    slug: opt.slug,
+                    title: opt.modelTitle ?? opt.title ?? opt.slug,
+                    thinkingEfforts: [],
+                  }),
+                );
+              }
+              if (opt.thinkingEffort != null && !m.thinkingEfforts.includes(opt.thinkingEffort)) {
+                m.thinkingEfforts.push(opt.thinkingEffort);
+              }
             }
-          }
-          return [...catalog.values()];
-        }, [props.models]);
-        useControl(scope, {
-          kind: "chat",
-          active: true,
-          conversationId: props.conversationId,
-          selectedModel: props.selectedModel,
-          isWorkConversation: props.isTppConversation,
-          catalog: props.models,
-          models,
-          loading: Boolean(props.isLoading),
-          sourceError: props.isError ? "模型目录读取失败" : null,
-          onModelChange: props.onModelChange,
-          onThinkingEffortChange: props.onThinkingEffortChange,
-        });
-        return null;
-      }),
+            return [...catalog.values()];
+          }, [props.models]);
+          useControl(scope, {
+            kind: "chat",
+            active: true,
+            conversationId: props.conversationId,
+            selectedModel: props.selectedModel,
+            isWorkConversation: props.isTppConversation,
+            catalog: props.models,
+            models,
+            loading: Boolean(props.isLoading),
+            sourceError: props.isError ? "模型目录读取失败" : null,
+            onModelChange: props.onModelChange,
+            onThinkingEffortChange: props.onThinkingEffortChange,
+          });
+          return null;
+        },
+      ),
     );
 
-    const threadSettingsRe = /([\w$]+)=\(0,[\w$]+\.[\w$]+\)\("modelSettings"\)/;
-    hook(
+    read(
       "任务模型状态模块",
-      (s) => threadSettingsRe.test(s),
+      (s) => s.includes('("modelSettings"'),
       (exportsObject, source) => {
-        const settings = source.match(threadSettingsRe)[1];
-        const hostRe = new RegExp(
-          `${RegExp.escape(settings)},\\{hostId:[^{}]*?\\(([\\w$.]+),[\\w$]+\\),threadId:`,
-          "g",
+        const settings = singleRef(
+          directCalls(source),
+          /([\w$]+)=[\w$.]+\("modelSettings"[,)]/g,
+          "任务模型设置",
         );
-        const host = single([...source.matchAll(hostRe)], "任务宿主状态")[1];
-        const getters = parseExports(source);
-        native.threadHost = findExportBySymbol(exportsObject, getters, host, "threadHost 原生导出");
+        const host = singleRef(source, /hostId:[\w$]+\(([\w$]+\.[\w$]+),/g, "任务宿主状态");
+        const hostRef = imported(source, host, "任务宿主导入");
         native.threadSettings = findExportBySymbol(
           exportsObject,
-          getters,
+          parseExports(source),
           settings,
           "threadSettings 原生导出",
         );
+        bindModuleRef("threadHost", hostRef);
       },
       { page: "dot", provides: ["threadHost", "threadSettings"] },
     );
@@ -1295,45 +1374,50 @@
       (s) => s.includes("AeonMessagingRoomView:"),
       "AeonMessagingRoomView",
       (fn) =>
-        observeComponent(fn, (props) => {
-          const scope = native.useScope(native.routeScope);
-          const conversationId = props.conversationId ?? null;
-          const active = props.active && conversationId !== null;
-          const hostId = native.useValue(native.threadHost, conversationId);
-          const key = native.useMemo(
-            () => (active ? { hostId, threadId: conversationId } : null),
-            [active, hostId, conversationId],
-          );
-          const settings = native.useValue(native.threadSettings, key);
-          const model = settings?.model?.trim() || null;
-          const extra = native.useMemo(() => new Set(model ? [model] : []), [model]);
-          const catalog = native.useThreadModels({
-            hostId,
-            enabled: active,
-            additionalAvailableModels: extra,
-          });
-          const models = native.useMemo(
-            () =>
-              (catalog.data?.models ?? []).map((item) => ({
-                slug: item.model,
-                title: item.displayName,
-                thinkingEfforts: item.supportedReasoningEfforts.map((e) => e.reasoningEffort),
-              })),
-            [catalog.data],
-          );
-          useControl(scope, {
-            kind: "dot",
-            active,
-            conversationId,
-            hostId,
-            selectedModel: { slug: model, thinkingEffort: settings?.reasoningEffort },
-            models,
-            loading: catalog.isPending,
-            sourceError: catalog.error ? String(catalog.error) : null,
-          });
-          return null;
-        }),
-      { page: "dot" },
+        observeModel(
+          fn,
+          () =>
+            native.useValue && native.threadSettings && native.threadHost && native.useThreadModels,
+          (props) => {
+            const scope = native.useScope(native.routeScope);
+            const conversationId = props.conversationId ?? null;
+            const active = props.active && conversationId !== null;
+            const hostId = native.useValue(native.threadHost, conversationId);
+            const key = native.useMemo(
+              () => (active ? { hostId, threadId: conversationId } : null),
+              [active, hostId, conversationId],
+            );
+            const settings = native.useValue(native.threadSettings, key);
+            const model = settings?.model?.trim() || null;
+            const extra = native.useMemo(() => new Set(model ? [model] : []), [model]);
+            const catalog = native.useThreadModels({
+              hostId,
+              enabled: active,
+              additionalAvailableModels: extra,
+            });
+            const models = native.useMemo(
+              () =>
+                (catalog.data?.models ?? []).map((item) => ({
+                  slug: item.model,
+                  title: item.displayName,
+                  thinkingEfforts: item.supportedReasoningEfforts.map((e) => e.reasoningEffort),
+                })),
+              [catalog.data],
+            );
+            useControl(scope, {
+              kind: "dot",
+              active,
+              conversationId,
+              hostId,
+              selectedModel: { slug: model, thinkingEffort: settings?.reasoningEffort },
+              models,
+              loading: catalog.isPending,
+              sourceError: catalog.error ? String(catalog.error) : null,
+            });
+            return null;
+          },
+        ),
+      { page: "dot", after: dotRoom },
     );
 
     const isConvOrigin = (s) =>
@@ -1379,25 +1463,22 @@
       { page: "home", use: (items) => items.model },
     );
 
+    const parsesCatalog = (s) =>
+      s.includes("modelConfigBySlug:") &&
+      s.includes("internalOptions:") &&
+      s.includes("workspaceModelPolicy:");
     hook(
       "模型目录模块",
-      (s) => s.includes("workspace_model_policy") && s.includes("modelConfigBySlug"),
+      parsesCatalog,
       (exports) => {
         bindFunctions(exports, {
-          modelOptions: (s) => /^[^{]*\{return [\w$]+\([\w$]+\)\.flat\(\)\}$/.test(s),
-          resolveModel: (s, fn) =>
-            fn.length === 2 &&
-            s.includes("defaultThinkingEffortByModelSlug") &&
-            s.includes(".isAvailable") &&
-            s.includes("versionId:"),
+          modelOptions: (s) => /return [^;{}]+\.flat\(\)/.test(s),
+          resolveModel: (s) => s.includes("option:") && s.includes("versionId:"),
         });
         wrapExport(
           exports,
           "目录解析",
-          (s) =>
-            s.includes("modelConfigBySlug:") &&
-            s.includes("internalOptions:") &&
-            s.includes("workspaceModelPolicy:"),
+          parsesCatalog,
           (fn) =>
             function (...args) {
               return extendModels(fn.apply(this, args));
@@ -1723,7 +1804,7 @@
       const scope = shared.appScope;
       if (!conv) throw new Error("当前会话尚未载入");
       if (!scope && (includeDetails || !conv.turns)) throw new Error("当前会话状态尚未载入");
-      if (!includeDetails) return conv.turns ?? native.turns(scope.get, conv.id);
+      if (!includeDetails) return conv.turns ?? scope.get(native.turns, conv.id);
       const mapping = scope.get(native.mapping, conv.id);
       const currentNode = scope.get(native.currentNode, conv.id);
       const turns = [];
@@ -1880,7 +1961,7 @@
       (...buttons) =>
       (_, source) => {
         for (const [name, match] of buttons) {
-          const ref = single([...new Set(Array.from(source.matchAll(match), (m) => m[1]))], name);
+          const ref = singleRef(source, match, name);
           bindModuleRef(name, imported(source, ref, name));
         }
       };
@@ -1930,7 +2011,7 @@
           });
           queueMicrotask(() => copyButton.signal.notify());
         }),
-      { page: "dot", use: usesCopy },
+      { page: "dot", use: usesCopy, after: dotRoom },
     );
 
     wrapComponent(
@@ -1969,7 +2050,7 @@
           },
         ],
       ],
-      { page: "dot", use: usesCopy },
+      { page: "dot", use: usesCopy, after: dotRoom },
     );
 
     function fillDotSlot(node, fill) {
@@ -2029,6 +2110,7 @@
       ],
       {
         page: "dot",
+        after: dotRoom,
         use: usesCopy,
         onExports: bindButtons(toolbarButton, [
           "dotControl",
@@ -2044,6 +2126,7 @@
       s.includes(".preview") && s.includes(".attachments.filter(") && s.includes(".lex(");
     bind("dotText", "Dot 消息正文模块", formatsDotText, formatsDotText, {
       page: "dot",
+      after: dotRoom,
       use: usesCopy,
     });
 
@@ -2053,40 +2136,33 @@
       page: "chat",
       use: (items) => items.early || usesFormattedCopy(items),
     });
-    hook(
+    read(
       "消息引用解析模块",
       copyFactory,
       (_, source) => {
-        const parse = single(
-          [
-            ...source.matchAll(
-              /\(0,([\w$.]+)\)\([\w$]+\.content,\{extensions:\[\(0,([\w$.]+)\)\(\)\],mdastExtensions:\[\(0,([\w$.]+)\)\(\)\]\}\)/g,
-            ),
-          ],
-          "原生 Markdown 解析",
-        );
-        const resolve = single(
-          [...source.matchAll(/\(0,([\w$.]+)\)\([\w$]+\.attributes,[\w$]+\.contentReferences\)/g)],
-          "原生引用解析",
-        )[1];
-        const tokens = single(
-          [...source.matchAll(/\(0,([\w$.]+)\)\([\w$]+,[\w$]+\.content,[\w$]+,[\w$]+\)/g)],
-          "原生引用节点",
-        )[1];
-        const get = (ref, label) => {
-          const [moduleId, key] = imported(source, ref, label);
+        const calls = directCalls(source);
+        const get = (pattern, label) => {
+          const [moduleId, key] = imported(source, singleRef(calls, pattern, label), label);
           return runtimeRequire(moduleId)[key];
         };
-        const parseMarkdown = get(parse[1], "Markdown parser");
-        const directiveSyntax = get(parse[2], "Directive syntax");
-        const directiveMdast = get(parse[3], "Directive mdast");
-        native.referenceTokens = get(tokens, "Reference nodes");
-        native.resolveReference = get(resolve, "Reference resolver");
-        native.parseMarkdown = (content) =>
-          parseMarkdown(content, {
-            extensions: [directiveSyntax()],
-            mdastExtensions: [directiveMdast()],
-          });
+        const parse = get(
+          /([\w$]+\.[\w$]+)\([\w$]+\.content,\{[^{}]*mdastExtensions:/g,
+          "Markdown 解析",
+        );
+        const syntax = get(/\bextensions:\[([\w$]+\.[\w$]+)\(\)/g, "指令语法");
+        const mdast = get(/\bmdastExtensions:\[([\w$]+\.[\w$]+)\(\)/g, "指令节点");
+        Object.assign(native, {
+          referenceTokens: get(
+            /([\w$]+\.[\w$]+)\([\w$]+,[\w$]+\.content,[\w$]+,[\w$]+\)/g,
+            "引用节点",
+          ),
+          resolveReference: get(
+            /([\w$]+\.[\w$]+)\([\w$]+\.attributes,[\w$]+\.contentReferences\)/g,
+            "引用解析",
+          ),
+          parseMarkdown: (content) =>
+            parse(content, { extensions: [syntax()], mdastExtensions: [mdast()] }),
+        });
       },
       {
         page: "chat",
@@ -2095,36 +2171,19 @@
       },
     );
 
-    hook(
+    read(
       "内容引用模块",
       (s) => s.includes('"chatgpt-content-reference"') && s.includes("content_references_by_file:"),
-      (exports) => {
-        native.referenceSources = findExport(
-          exports,
-          "引用来源",
-          matchFunction((s) => s.includes(".fallback_items") && s.includes(".sources")),
-        )[1];
-        native.referenceText = findExport(
-          exports,
-          "引用标题",
-          matchFunction(
-            (s) =>
-              s.includes(".alt") &&
-              s.includes(".prompt_text") &&
-              s.indexOf(".alt") < s.indexOf(".title"),
-          ),
-        )[1];
-        native.referenceUrl = findExport(
-          exports,
-          "引用地址",
-          matchFunction((s) => s.includes(".cloud_doc_url") && s.includes(".source_url")),
-        )[1];
-        native.markerText = findExport(
-          exports,
-          "引用标记文本",
-          matchFunction((s) => s.includes(".payload.length")),
-        )[1];
-      },
+      (exports) =>
+        bindFunctions(exports, {
+          referenceSources: (s) => s.includes(".fallback_items") && s.includes(".sources"),
+          referenceText: (s) =>
+            s.includes('"prompt_text"') &&
+            s.includes('"alt"') &&
+            s.indexOf('"alt"') < s.indexOf('"title"'),
+          referenceUrl: (s) => s.includes('"cloud_doc_url"') && s.includes('"source_url"'),
+          markerText: (s) => s.includes(".payload.length"),
+        }),
       {
         page: "chat",
         use: usesFormattedCopy,
@@ -2132,34 +2191,28 @@
       },
     );
 
-    hook(
+    bind(
+      "fallbackMarkdown",
       "富文本消息模块",
       (s) => s.includes("fallbackMarkdownVersion:"),
-      (exports) => {
-        native.fallbackMarkdown = findExport(
-          exports,
-          "富文本 Markdown",
-          matchFunction((s) => s.includes(".data?.model_dil_v2.fallbackMarkdown")),
-        )[1];
-      },
-      { page: "chat", use: usesFormattedCopy, provides: ["fallbackMarkdown"] },
+      (s) => s.includes(".model_dil_v2.fallbackMarkdown"),
+      { page: "chat", use: usesFormattedCopy },
     );
 
-    hook(
+    const serializesLink = (s) =>
+      s.includes('type:"link"') && s.includes('type:"text"') && s.includes("resourceLink:");
+    read(
       "Markdown 序列化模块",
-      (s) => s.includes("resourceLink:!0") && /\(0,[\w$.]+\)\(\{type:"link"/.test(s),
+      serializesLink,
       (exports, source) => {
-        native.markdownLink = findExport(
-          exports,
-          "Markdown 链接序列化",
-          matchFunction((s) => s.includes("resourceLink:!0") && s.includes('type:"link"')),
-        )[1];
-        const serializer = single(
-          [...native.markdownLink.toString().matchAll(/\(0,([\w$.]+)\)\(\{type:"link"/g)],
+        const [, link] = findExport(exports, "Markdown 链接序列化", matchFunction(serializesLink));
+        const serializer = singleRef(
+          directCalls(link.toString()),
+          /([\w$]+\.[\w$]+)\(\{[^{}]*\btype:"link"/g,
           "Markdown 序列化函数",
-        )[1];
-        const [moduleId, key] = imported(source, serializer, "Markdown 序列化模块");
-        native.markdown = runtimeRequire(moduleId)[key];
+        );
+        bindModuleRef("markdown", imported(source, serializer, "Markdown 序列化模块"));
+        native.markdownLink = link;
       },
       { page: "chat", use: usesFormattedCopy, provides: ["markdown", "markdownLink"] },
     );
@@ -2172,32 +2225,39 @@
       { page: "chat", use: usesFormattedCopy },
     );
 
-    hook(
-      "消息数据模块",
-      (s) =>
-        s.includes("is_visually_hidden_from_conversation") && s.includes(".search_model_queries"),
+    const messageData = (s) =>
+      s.includes(".current_node") &&
+      s.includes(".mapping[") &&
+      s.includes(".parts") &&
+      s.includes(".text");
+    bind(
+      "messageContent",
+      "消息正文接口",
+      messageData,
+      (s) => s.includes(".content") && s.includes(".parts") && s.includes(".text"),
+      { page: "chat", use: (items) => items.raw || items.details },
+    );
+    read(
+      "消息分支遍历",
+      messageData,
       (exports, source) => {
-        const walk = single(
-          [
-            ...source.matchAll(
-              /function ([\w$]+)\([\w$]+,[\w$]+\)\{let [\w$]+=\[\],[\w$]+=new Set,[\w$]+=[\w$]+\.current_node/g,
-            ),
-          ],
+        const walk = singleRef(
+          source,
+          /function ([\w$]+)\([^)]*\)\{[^{}]*\.current_node\b/g,
           "会话分支遍历",
-        )[1];
+        );
         bindFunctions(exports, {
-          branchMessages: (s) => new RegExp(`return ${RegExp.escape(walk)}\\([\\w$]+\\)}`).test(s),
-          turnMessages: (s) => s.includes('"user"===') && s.includes(`return ${walk}(`),
-          messageContent: (s) => s.includes(".parts.map(") && s.includes(".text"),
-          searchQueries: (s) => s.includes(".search_model_queries"),
+          branchMessages: (s) => new RegExp(`return ${RegExp.escape(walk)}\\([\\w$]+\\)`).test(s),
+          turnMessages: (s) => s.includes('"user"') && s.includes(`return ${walk}(`),
         });
       },
-      {
-        page: "chat",
-        use: (items) => items.raw || items.details,
-        provides: ["branchMessages", "turnMessages", "messageContent", "searchQueries"],
-      },
+      { page: "chat", use: (items) => items.details, provides: ["branchMessages", "turnMessages"] },
     );
+    const readsSearchQueries = (s) => s.includes(".search_model_queries");
+    bind("searchQueries", "消息搜索词", readsSearchQueries, readsSearchQueries, {
+      page: "chat",
+      use: (items) => items.details,
+    });
 
     bind(
       "renderMessage",
@@ -2211,34 +2271,36 @@
     );
 
     wrapComponent(
-      "消息复制入口",
-      (s) => isMessageModule(s) && isUserMessage(s) && isMessageActions(s),
+      "用户消息复制入口",
+      userMessageModule,
       [
-        [
-          isUserMessage,
-          (fn) => (props) =>
-            userCopyCtx.provide(
-              { item: props.item, conversationId: props.conversationId },
-              el(fn, props),
-            ),
-          usesRawCopy,
-        ],
-        [
-          isMessageActions,
-          (fn) => (props) => {
-            const key = `${props.conversationId}:${props.assistantItem?.messageId}`;
-            const getText = props.getCopyText;
-            native.useLayoutEffect(() => {
-              if (!props.assistantItem || !getText) return;
-              mountedCopy.set(key, getText);
-              return () => {
-                if (mountedCopy.get(key) === getText) mountedCopy.delete(key);
-              };
-            }, [key, getText, props.assistantItem]);
-            const result = fn(props);
-            return result && shared.assistantActionsCtx.provide(props, result);
-          },
-        ],
+        isUserMessage,
+        (fn) => (props) =>
+          userCopyCtx.provide(
+            { item: props.item, conversationId: props.conversationId },
+            el(fn, props),
+          ),
+      ],
+      { page: "chat", use: usesRawCopy },
+    );
+    wrapComponent(
+      "助手回复入口",
+      isTurnView,
+      [
+        isMessageActions,
+        (fn) => (props) => {
+          const key = `${props.conversationId}:${props.assistantItem?.messageId}`;
+          const getText = props.getCopyText;
+          native.useLayoutEffect(() => {
+            if (!props.assistantItem || !getText) return;
+            mountedCopy.set(key, getText);
+            return () => {
+              if (mountedCopy.get(key) === getText) mountedCopy.delete(key);
+            };
+          }, [key, getText, props.assistantItem]);
+          const result = fn(props);
+          return result && shared.assistantActionsCtx.provide(props, result);
+        },
       ],
       {
         page: "chat",
@@ -2247,8 +2309,7 @@
     );
 
     const isUserCopyButton = (s) =>
-      s.includes('surface:"user_message"') &&
-      /\(0,[\w$]+\.[\w$]+\)\([\w$]+,[\w$]+\)\.then\(/.test(s);
+      s.includes('surface:"user_message"') && s.includes("copyContentRef:");
     wrapComponent(
       "用户消息复制按钮",
       isUserCopyButton,
@@ -2341,9 +2402,12 @@
     });
 
     const editorThreshold = /Math\.max\([^)]+\)>=([\w$.]+)&&[\w$]+\.emit\("pasted-text",/g;
-    const observer =
-      /\(0,([\w$.]+)\)\([\w$]+,([\w$]+=>\(0,[\w$.]+\)\([\w$]+,[\w$]+\.view\.state\.doc\.content\.size\)),"document"\)/g;
     const usesAttachments = (items) => pasteMode !== "text" && items.paste;
+    const settings = registerEntry({
+      label: "粘贴设置接口",
+      predicate: (s) => s.includes(".useStatsigClient") && s.includes(".client"),
+      use: usesAttachments,
+    });
 
     registerEntry({
       label: "粘贴附件处理模块",
@@ -2353,23 +2417,16 @@
         s.includes(".view.state.doc.content.size"),
       use: usesAttachments,
       imports(source) {
-        const [, observe, select] = single([...source.matchAll(observer)], "编辑器长度订阅");
-        const [, threshold] = single(
-          [...source.matchAll(/\.get\("paste-threshold",([\w$.]+)\)/g)],
-          "附件阈值",
+        const calls = directCalls(source);
+        const observe = singleRef(
+          calls,
+          /([\w$]+\.[\w$]+)\([\w$]+,[\w$]+=>[\w$.]+\([\w$]+,[\w$]+\.view\.state\.doc\.content\.size\),"document"\)/g,
+          "编辑器长度订阅",
         );
-        const at = source.indexOf('"paste-file-support"');
-        const setup = source.slice(source.lastIndexOf("uploadReadiness:", at), at);
-        const [, client] = single(
-          [...setup.matchAll(/=\(0,([\w$.]+)\)\(\),\{authMethod:/g)],
-          "粘贴设置",
-        );
-        const [, restore] = single(
-          [
-            ...source.matchAll(
-              /pastedText:\{[^;]*?text:\(0,([\w$.]+)\)\([\w$]+\.length\)\?[\w$]+:void 0/g,
-            ),
-          ],
+        const threshold = singleRef(source, /\.get\("paste-threshold",([\w$.]+)\)/g, "附件阈值");
+        const restore = singleRef(
+          calls,
+          /pastedText:\{[^;]*?text:([\w$.]+)\(([\w$]+)\.length\)\?\2:void 0/g,
           "粘贴回填",
         );
         let minimum;
@@ -2379,7 +2436,12 @@
             observe,
             (fn) => ({
               value(controller, read, ...args) {
-                if (controller && read.toString() === select) limits.set(controller.view, read);
+                if (
+                  controller &&
+                  args[0] === "document" &&
+                  read.toString().includes(".view.state.doc.content.size")
+                )
+                  limits.set(controller.view, read);
                 return fn(controller, read, ...args);
               },
             }),
@@ -2393,7 +2455,7 @@
           ],
           [restore, (fn) => ({ value: (len) => fn(attaching ? Math.max(minimum, len) : len) })],
           [
-            client,
+            [settings.id, (s) => s.includes(".client")],
             (useClient) => ({
               value(...args) {
                 const raw = useClient(...args);
@@ -2725,7 +2787,7 @@
     };
     wrapComponent(
       "用户消息时间",
-      (s) => isMessageModule(s) && isUserMessage(s),
+      userMessageModule,
       [
         isUserMessage,
         (fn) => {
@@ -2788,24 +2850,30 @@
       );
     };
 
-    wrap(
-      "轮次操作栏条件模块",
-      (s) => s.includes(".suppressTurnActions") && /"in_progress"!==[\w$]+\.status/.test(s),
-      (s) => s.includes(".suppressTurnActions"),
-      (fn) =>
-        function (turn) {
-          if (fn.call(this, turn)) return true;
-          if (!earlyActions.get() || !turn || turn.suppressTurnActions === true) return false;
-          if (shared.messageInfo.get()) return true;
-          return (turn.items ?? []).some(
-            (item) =>
-              (item?.type === "generated-image" && item.src != null) ||
-              (item?.type === "assistant-message" &&
-                (item.completed === true || Boolean(native.messageText?.(item).trim()))),
-          );
-        },
-      { page: "chat", use: usesEarly },
-    );
+    registerEntry({
+      label: "轮次操作栏条件",
+      predicate: isTurnView,
+      page: "chat",
+      use: usesEarly,
+      imports: () => [
+        [
+          [branchState.id, (s) => s.includes(".suppressTurnActions")],
+          (fn) => ({
+            value(turn) {
+              if (fn.call(this, turn)) return true;
+              if (!earlyActions.get() || !turn || turn.suppressTurnActions === true) return false;
+              if (shared.messageInfo.get()) return true;
+              return (turn.items ?? []).some(
+                (item) =>
+                  (item?.type === "generated-image" && item.src != null) ||
+                  (item?.type === "assistant-message" &&
+                    (item.completed === true || Boolean(native.messageText?.(item).trim()))),
+              );
+            },
+          }),
+        ],
+      ],
+    });
 
     const actionRowProps = (s) =>
       s.includes("getCopyText:") &&
@@ -2825,7 +2893,7 @@
               : "";
           const customCopy = shared.useAssistantCopy(context);
           const showInfo = shared.messageInfo.use() && context;
-          if (!earlyEnabled && !customCopy && !showInfo) return el(fn, props);
+          if (!context || (!earlyEnabled && !customCopy && !showInfo)) return el(fn, props);
           return el(fn, {
             ...props,
             ...(showInfo
@@ -2877,7 +2945,7 @@
 
     wrapComponent(
       "消息操作模块",
-      (s) => isMessageModule(s) && isMessageActions(s) && isTurnView(s),
+      isTurnView,
       [
         [
           isMessageActions,
@@ -2896,6 +2964,7 @@
             if (
               !earlyActions.get() ||
               !result ||
+              props.turn.suppressTurnActions ||
               props.turnActions !== undefined ||
               [result.props.children].flat().some(containsActions)
             ) {
@@ -2941,141 +3010,113 @@
       return value;
     };
 
-    hook(
-      "侧栏入口模块",
-      (s) => s.includes("topLevelDestinationIds:") && s.includes("availableDestinations:"),
-      (_, source) => {
-        const [, context] = single(
-          [
-            ...source.matchAll(
-              /\.jsxs\)\(([\w$]+\.[\w$]+),\{value:[\w$]+,children:\[[\w$]+,[\w$]+\]/g,
-            ),
-          ],
-          "侧栏入口上下文",
-        );
-        native.sidebarContext = valueOf(source, context);
-        const callers = new Set(
-          [...source.matchAll(/(?<![\w$.])([\w$]+)\("\/[^"]*",\{state:/g)].map((m) => m[1]),
-        );
-        const hooks = [...source.matchAll(/(?<![\w$.])([\w$]+)=\(0,([\w$]+\.[\w$]+)\)\(\)/g)];
-        const navigate = single(
-          [...new Set(hooks.filter((m) => callers.has(m[1])).map((m) => m[2]))],
-          "侧栏导航接口",
-        );
-        const aliases = hooks
-          .filter((m) => m[2] === navigate)
-          .map((m) => RegExp.escape(m[1]))
-          .join("|");
-        const call = new RegExp(
-          "(?<![\\w$.])(?:" +
-            aliases +
-            ')\\((?:"(/[^"\\\\]*)"|([\\w$]+(?:\\.[\\w$]+)+)|`\\$\\{([\\w$.]+)\\}([^`$]*)`)(?=[,)])',
-        );
-        native.destinationHref = (item) => {
-          const handler = item.onSelect?.toString();
-          if (!handler || !source.includes(handler)) return;
-          const m = call.exec(handler);
-          if (!m) return;
-          if (m[1]) return m[1];
-          const base = valueOf(source, m[2] ?? m[3]);
-          if (typeof base === "string" && base.startsWith("/")) return base + (m[4] ?? "");
-        };
-      },
-      { use: usesLinks },
-    );
-
-    hook(
+    read(
       "侧栏资料导航模块",
       (s) =>
-        s.includes(".activate()") &&
-        s.includes(',"library")') &&
-        s.includes(',"sites")') &&
-        s.includes("sidebarArea:"),
+        s.includes('"library"') &&
+        s.includes('"sites"') &&
+        s.includes('"automations"') &&
+        s.includes('"sidebar"'),
       (exports, source) => {
-        const find = (name, match) => findExport(exports, name, matchFunction(match))[1].toString();
-        const library = find(
-          "资料库导航",
-          (s) => s.includes(".activate()") && s.includes(',"sidebar")'),
-        );
+        const find = (name) =>
+          directCalls(
+            findExport(
+              exports,
+              name,
+              matchFunction((s) => s.includes(`"${name}"`)),
+            )[1].toString(),
+          );
         const [, format, location] = single(
-          [
-            ...library.matchAll(
-              /\(0,([\w$.]+)\)\([\w$]+\?\?\(0,([\w$.]+)\)\([\w$]+\),"sidebar"\)/g,
-            ),
-          ],
+          [...find("library").matchAll(/([\w$.]+)\([\w$]+\?\?([\w$.]+)\([\w$]+\),"sidebar"\)/g)],
           "资料库浏览器地址",
         );
-        const sites = find("站点导航", (s) => s.includes(',"sites")') && s.includes("return void"));
-        const [, flag, base, space] = single(
-          [
-            ...sites.matchAll(
-              /!\w+\.get\(([\w$.]+)\)\)return void [\w$]+\("([^"\\]+)",\{state:[\w$]+\}\);let [\w$]+=([\w$.]+),/g,
-            ),
-          ],
+        const [, flag, space, base] = single(
+          [...find("sites").matchAll(/\.get\(([\w$.]+)\)\)*\?([\w$.]+):"(\/[^"]+)"/g)],
           "站点浏览器地址",
         );
-        native.libraryHref = (scope) =>
-          valueOf(source, format)(valueOf(source, location)(scope), "sidebar");
-        native.sitesHref = (scope) =>
-          scope.get(valueOf(source, flag)) ? valueOf(source, space) : base;
+        const automations = singleRef(find("automations"), /([\w$]+\.[\w$]+)\(\)/g, "自动化地址");
+        const formatLibrary = valueOf(source, format);
+        const libraryLocation = valueOf(source, location);
+        const spaceEnabled = valueOf(source, flag);
+        const sitesPath = valueOf(source, space);
+        native.sidebarPaths = {
+          "builtin:library": (scope) => formatLibrary(libraryLocation(scope), "sidebar"),
+          "builtin:sites": (scope) => (scope.get(spaceEnabled) ? sitesPath : base),
+          "builtin:automations": valueOf(source, automations),
+        };
       },
-      { use: usesLinks, provides: ["libraryHref", "sitesHref"] },
+      { use: usesLinks, provides: ["sidebarPaths"] },
     );
 
-    hook(
-      "插件目录导航模块",
-      (s) =>
-        s.includes("pluginDirectoryEntrypoint:") &&
-        s.includes("CodexNavClicked") &&
-        /\{item:[\w$]+\?"/.test(s),
-      (exports) => {
-        const fn = findExport(
-          exports,
-          "插件目录导航",
-          matchFunction((s) => s.includes("pluginDirectoryEntrypoint:")),
-        )[1];
-        const [, flag, yes, no] = single(
-          [...fn.toString().matchAll(/\{item:([\w$]+)\?"([^"]+)":"([^"]+)"\}/g)],
-          "插件入口类型",
-        );
-        const [, first, second] = single(
-          [
-            ...fn
-              .toString()
-              .matchAll(
-                new RegExp(
-                  `\\(${RegExp.escape(flag)}\\?"(/[^"\\\\]+)":"(/[^"\\\\]+)",\\{state:`,
-                  "g",
-                ),
-              ),
-          ],
-          "插件入口地址",
-        );
-        native.pluginHrefs = new Map([
-          [yes, first],
-          [no, second],
-        ]);
-      },
-      { use: usesLinks, provides: ["pluginHrefs"] },
-    );
-
-    const lookupDestinationPath = (item) => {
-      const direct = item.browserHref ?? item.href;
-      if (direct) return direct;
-      const app = item.icon?.props?.entry ?? item.endContent?.props?.entry;
-      if (app?.path && item.id === `mcp:${app.id}`) return app.path;
-      const href = native.destinationHref?.(item);
-      if (href) return href;
-      if (item.peekProductMode === "codex") return "/codex";
-      if (item.id === "builtin:library" && shared.appScope)
-        return native.libraryHref?.(shared.appScope);
-      if (item.id === "builtin:sites" && shared.appScope)
-        return native.sitesHref?.(shared.appScope);
-      if (item.id === "builtin:skills") return native.pluginHrefs?.get(item.analyticsDestination);
-      return Object.values(native.sidebarRoutes ?? {}).find(
-        (route) => route.destinationId === item.id,
-      )?.path;
+    const navigationTargets = (s) =>
+      s.includes("availableDestinations:") && s.includes("browserHref:");
+    let sidebarContext;
+    const withHref = (item) => {
+      if (item.disabled || item.browserHref != null) return item;
+      try {
+        const app = item.icon?.props?.entry;
+        const path = native.sidebarPaths?.[item.id];
+        const browserHref =
+          app && item.id === `mcp:${app.id}`
+            ? app.path
+            : path
+              ? path(shared.appScope)
+              : native.destinationHref?.(item);
+        if (browserHref) return { ...item, browserHref };
+      } catch (error) {
+        reportOperationFailure(`读取侧栏地址 ${item.id}`, error);
+      }
+      return item;
     };
+    wrapComponent(
+      "侧栏入口模块",
+      navigationTargets,
+      [
+        navigationTargets,
+        (fn) => (props) => {
+          const enabled = newTab.use();
+          const provider = fn(props);
+          const { value } = provider.props;
+          sidebarContext = provider.type;
+          return native.useMemo(
+            () =>
+              enabled
+                ? native.cloneElement(provider, {
+                    value: {
+                      ...value,
+                      availableDestinations: value.availableDestinations.map(withHref),
+                    },
+                  })
+                : provider,
+            [provider, enabled],
+          );
+        },
+      ],
+      {
+        use: usesLinks,
+        onExports(_, source) {
+          const aliases = new Set(
+            Array.from(source.matchAll(/(?<![\w$.])([\w$]+)\("\/[^"\\]*"[,)]/g), (m) =>
+              RegExp.escape(m[1]),
+            ),
+          );
+          if (!aliases.size) throw new Error("侧栏导航接口未找到");
+          const call = new RegExp(
+            `(?<![\\w$.])(?:${[...aliases].join("|")})` +
+              '\\((?:"(/[^"\\\\]*)"|([\\w$]+(?:\\.[\\w$]+)+)|`\\$\\{([\\w$.]+)\\}([^`$]*)`)(?=[,)])',
+          );
+          native.destinationHref = (item) => {
+            const handler = item.onSelect?.toString();
+            if (!handler || !source.includes(handler)) return;
+            const m = call.exec(handler);
+            if (!m) return;
+            if (m[1]) return m[1];
+            const base = valueOf(source, m[2] ?? m[3]);
+            if (typeof base === "string" && base.startsWith("/")) return base + (m[4] ?? "");
+          };
+        },
+      },
+    );
 
     const useSidebarHref = (props) => {
       const direct = props.browserHref ?? props.href;
@@ -3090,19 +3131,14 @@
       if (projectId) return native.projectHref?.(projectId);
       const destination = props.destinationId ?? props["data-sidebar-destination"];
       if (!destination) return;
+      if (destination === "builtin:orbit") return native.dotHref?.("home");
       const orbitPrefix = "builtin:orbit:";
       if (destination.startsWith(orbitPrefix))
         return native.dotHref?.(destination.slice(orbitPrefix.length));
-      const context = native.sidebarContext;
       const item =
-        context &&
-        native.use(context)?.availableDestinations.find((entry) => entry.id === destination);
-      if (!item || item.disabled) return;
-      try {
-        return lookupDestinationPath(item);
-      } catch (error) {
-        reportOperationFailure(`读取侧栏地址 ${destination}`, error);
-      }
+        sidebarContext &&
+        native.use(sidebarContext)?.availableDestinations.find((entry) => entry.id === destination);
+      if (item && !item.disabled) return item.browserHref;
     };
 
     const isModifiedClick = (e) =>
@@ -3117,86 +3153,90 @@
       }
     };
 
-    const navItem = (s) =>
-      s.includes("excludeFromNavigation:") &&
-      s.includes('"data-sidebar-destination":') &&
-      s.includes("animatedIcon:");
-    wrap(
-      "侧栏导航组件模块",
-      navItem,
-      navItem,
-      (fn) => (props) => {
-        const to =
-          newTab.use() &&
-          props.to == null &&
-          !props.disabled &&
-          props.interactive !== false &&
-          String(props["aria-disabled"]) !== "true" &&
-          useSidebarHref(props);
-        return el(
-          fn,
-          to
-            ? { ...props, to, onClick: props.onClick ? sidebarClick(props.onClick) : undefined }
-            : props,
-        );
-      },
+    wrapComponent(
+      "侧栏导航项",
+      (s) => s.includes('"data-sidebar-destination":'),
+      [
+        [
+          (s) =>
+            s.includes("destinationId:") &&
+            s.includes('"data-sidebar-destination":') &&
+            /\.to\b/.test(s),
+          (fn) => (props) => {
+            const to =
+              newTab.use() &&
+              props.to == null &&
+              !props.disabled &&
+              props.interactive !== false &&
+              String(props["aria-disabled"]) !== "true" &&
+              useSidebarHref(props);
+            return el(
+              fn,
+              to
+                ? { ...props, to, onClick: props.onClick ? sidebarClick(props.onClick) : undefined }
+                : props,
+            );
+          },
+        ],
+        [
+          (s) => s.includes("hasNavigationLink:") && s.includes("onPress:"),
+          (fn) => (props) => {
+            const href =
+              newTab.use() &&
+              !props.hasNavigationLink &&
+              !props.isDisabled &&
+              useSidebarHref(props);
+            if (!href) return el(fn, props);
+            const [content, ...actions] = Array.isArray(props.children)
+              ? props.children
+              : [props.children];
+            return el(
+              fn,
+              { ...props, hasNavigationLink: true },
+              el(
+                "a",
+                {
+                  href,
+                  draggable: false,
+                  "data-interactive-row-link": true,
+                  "aria-label": props["aria-label"],
+                  "aria-labelledby": props["aria-labelledby"],
+                  "aria-current": props.isActive ? "page" : undefined,
+                  className:
+                    "flex min-w-0 flex-1 before:pointer-events-auto before:absolute before:inset-0 before:-z-10 before:rounded-[inherit] focus-visible:before:outline focus-visible:before:outline-2 focus-visible:before:outline-offset-[-2px] focus-visible:before:outline-ring",
+                },
+                content,
+              ),
+              ...actions,
+            );
+          },
+        ],
+      ],
       { use: usesLinks },
     );
 
-    wrap(
-      "侧栏行组件模块",
-      (s) => s.includes("hasNavigationLink:") && s.includes("data-sidebar-cycle-item"),
-      (s) => s.includes("hasNavigationLink:"),
-      (fn) => (props) => {
-        const href =
-          newTab.use() && !props.hasNavigationLink && !props.isDisabled && useSidebarHref(props);
-        if (!href) return el(fn, props);
-        const [content, ...actions] = Array.isArray(props.children)
-          ? props.children
-          : [props.children];
-        return el(
-          fn,
-          { ...props, hasNavigationLink: true },
-          el(
-            "a",
-            {
-              href,
-              draggable: false,
-              "data-interactive-row-link": true,
-              "aria-label": props["aria-label"],
-              "aria-labelledby": props["aria-labelledby"],
-              "aria-current": props.isActive ? "page" : undefined,
-              className:
-                "flex min-w-0 flex-1 before:pointer-events-auto before:absolute before:inset-0 before:-z-10 before:rounded-[inherit] focus-visible:before:outline focus-visible:before:outline-2 focus-visible:before:outline-offset-[-2px] focus-visible:before:outline-ring",
-            },
-            content,
-          ),
-          ...actions,
-        );
-      },
-      { use: usesLinks },
-    );
-
-    wrap(
-      "侧栏按钮链接模块",
-      (s) => /let ([\w$]+)=[\w$]+=>\{let\{type:/.test(s) && s.includes('"data-uniform"'),
-      (s) => s.includes('"data-uniform"') && s.includes("type:"),
-      (fn) => (props) => {
-        const enabled = newTab.use();
-        const button = fn(props);
-        const href =
-          enabled &&
-          button.type === "button" &&
-          !button.props.disabled &&
-          String(button.props["aria-disabled"]) !== "true" &&
-          useSidebarHref(button.props);
-        if (!href) return button;
-        const attrs = { ...button.props, href };
-        delete attrs.type;
-        delete attrs.disabled;
-        if (attrs.onClick) attrs.onClick = sidebarClick(attrs.onClick);
-        return el("a", attrs);
-      },
+    wrapComponent(
+      "新建聊天按钮",
+      (s) => s.includes("onStartChat:") && s.includes('"sidebar-new-chat"'),
+      [
+        (s) => s.includes('"data-uniform"') && s.includes("type:"),
+        (fn) => (props) => {
+          const enabled = newTab.use();
+          const button = fn(props);
+          const href =
+            enabled &&
+            button.type === "button" &&
+            !button.props.disabled &&
+            String(button.props["aria-disabled"]) !== "true" &&
+            useSidebarHref(props);
+          if (!href) return button;
+          const attrs = { ...button.props, href };
+          delete attrs.type;
+          delete attrs.disabled;
+          if (attrs.onClick) attrs.onClick = sidebarClick(attrs.onClick);
+          return el("a", attrs);
+        },
+      ],
       { use: usesLinks },
     );
 
@@ -3252,16 +3292,6 @@
         }
       },
       { use: usesLinks },
-    );
-
-    bind(
-      "sidebarRoutes",
-      "侧栏路由模块",
-      (s) =>
-        s.includes('destinationId:"builtin:home"') &&
-        s.includes('destinationId:"builtin:automations"'),
-      (v) => v?.home?.destinationId === "builtin:home",
-      { raw: true, use: usesLinks },
     );
 
     bind(
