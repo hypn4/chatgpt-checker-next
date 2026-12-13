@@ -56,11 +56,11 @@ bun install --cwd .localization --frozen-lockfile
 bun run --cwd .localization sync
 ```
 
-`sync`는 현재 원본에서 번역할 문구를 찾습니다. 기존 번역은 유지하고 새 문구만 `null`로 추가합니다.
+`sync`는 현재 원본에서 번역할 문구를 찾습니다. 기존 번역은 유지하고 더 이상 쓰이지 않는 미번역(`null`) 항목은 제거하며, 새 문구만 `null`로 추가합니다.
 
 ## 번역
 
-`bun run --cwd .localization check`로 현재 원본에서 누락된 번역을 확인합니다. `locales/ko-KR.json`의 활성 항목 중 값이 `null`인 문구만 번역합니다. 더 이상 사용되지 않는 문구는 남겨 둡니다.
+`bun run --cwd .localization check`로 현재 원본에서 누락된 번역을 확인합니다. `locales/ko-KR.json`에서 값이 `null`인 항목을 번역합니다. 이미 번역된 과거 문구는 남겨 둡니다.
 
 용어는 `locales/glossary.ko.json`을 기준으로 맞춥니다. 변수, URL, 모델 이름, slug, HTML 구조는 원문 그대로 유지합니다.
 

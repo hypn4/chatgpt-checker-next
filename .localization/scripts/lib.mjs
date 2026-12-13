@@ -187,7 +187,13 @@ export function extractTranslatableKeys(source) {
 }
 
 export function mergeTranslationCatalog(keys, current = {}) {
-  const merged = { ...current };
+  const active = new Set(keys);
+  const merged = {};
+  for (const [key, value] of Object.entries(current)) {
+    if ((typeof value === "string" && value.length > 0) || active.has(key)) {
+      merged[key] = value;
+    }
+  }
   for (const key of keys) {
     if (!Object.hasOwn(merged, key)) merged[key] = null;
   }

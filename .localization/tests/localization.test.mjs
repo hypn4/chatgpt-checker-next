@@ -140,6 +140,25 @@ describe("translation catalog", () => {
     });
   });
 
+  test("removes inactive untranslated entries while keeping active untranslated keys", () => {
+    expect(
+      mergeTranslationCatalog(
+        ["读取中…", "保留未译"],
+        {
+          "旧字符串": "예전 문자열",
+          "过期未译": null,
+          "过期空串": "",
+          "读取中…": "불러오는 중…",
+          "保留未译": null,
+        },
+      ),
+    ).toEqual({
+      "旧字符串": "예전 문자열",
+      "读取中…": "불러오는 중…",
+      "保留未译": null,
+    });
+  });
+
   test("reports only active untranslated keys", () => {
     expect(
       findMissingTranslations(
