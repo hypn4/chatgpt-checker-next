@@ -4,7 +4,7 @@
 // @homepage     https://github.com/hypn4/chatgpt-checker-next
 // @author       zetaloop, hypn4 (한국어 현지화)
 // @icon         data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+PHBhdGggZmlsbD0iIzJjM2U1MCIgZD0iTTMyIDJDMTUuNDMyIDIgMiAxNS40MzIgMiAzMnMxMy40MzIgMzAgMzAgMzAgMzAtMTMuNDMyIDMwLTMwUzQ4LjU2OCAyIDMyIDJ6bTAgNTRjLTEzLjIzMyAwLTI0LTEwLjc2Ny0yNC0yNFMxOC43NjcgOCAzMiA4czI0IDEwLjc2NyAyNCAyNFM0NS4yMzMgNTYgMzIgNTZ6Ii8+PHBhdGggZmlsbD0iIzNkYzJmZiIgZD0iTTMyIDEyYy0xMS4wNDYgMC0yMCA4Ljk1NC0yMCAyMHM4Ljk1NCAyMCAyMCAyMCAyMC04Ljk1NCAyMC0yMFM0My4wNDYgMTIgMzIgMTJ6bTAgMzZjLTguODM3IDAtMTYtNy4xNjMtMTYtMTZzNy4xNjMtMTYgMTYtMTYgMTYgNy4xNjMgMTYgMTZTNDAuODM3IDQ4IDMyIDQ4eiIvPjxwYXRoIGZpbGw9IiMwMGZmN2YiIGQ9Ik0zMiAyMGMtNi42MjcgMC0xMiA1LjM3My0xMiAxMnM1LjM3MyAxMiAxMiAxMiAxMi01LjM3MyAxMi0xMlMzOC42MjcgMjAgMzIgMjB6bTAgMjBjLTQuNDE4IDAtOC0zLjU4Mi04LThzMy41ODItOCA4LTggOCAzLjU4MiA4IDgtMy41ODIgOC04IDh6Ii8+PGNpcmNsZSBmaWxsPSIjZmZmIiBjeD0iMzIiIGN5PSIzMiIgcj0iNCIvPjwvc3ZnPg==
-// @version      6.0.0.0
+// @version      6.1.0.1
 // @description  ChatGPT와 Codex의 계정, 사용량 및 서비스 정보를 확인합니다.
 // @match        *://chatgpt.com/*
 // @grant        GM_addElement
@@ -71,7 +71,6 @@
 
   const wrappedComponents = new WeakSet();
   let enabledEntries = new Set();
-  let enabledRules = new Set();
   let runtimeRequire = null;
   let environmentState = null;
   let injectionStarted = false;
@@ -154,12 +153,8 @@
 
   const syncEnabledEntries = () => {
     const pages = ALL_PAGES.map((page) => [page, getActiveItems(page)]);
-    const check = (use) => !use || pages.some(([page, items]) => Boolean(use(items, page)));
-    enabledEntries = new Set(entries.filter((e) => check(e.use)));
-    enabledRules = new Set(
-      entries.flatMap((e) =>
-        enabledEntries.has(e) && e.rules ? e.rules.filter((r) => check(r.use)) : [],
-      ),
+    enabledEntries = new Set(
+      entries.filter((e) => !e.use || pages.some(([page, items]) => e.use(items, page))),
     );
   };
 
@@ -203,6 +198,11 @@
     if (items.length !== 1) throw new Error(`${label}에서 일치한 결과: ${items.length} 개`);
     return items[0];
   };
+
+  const singleRef = (source, pattern, label) =>
+    single([...new Set(Array.from(source.matchAll(pattern), (m) => m[1]))], label);
+
+  const directCalls = (source) => source.replace(/\(0,([\w$]+\.[\w$]+)\)(?=\()/g, "$1");
 
   const readExports = (exportsObject) => {
     const pairs = [];
@@ -264,8 +264,11 @@
 
   const imported = (source, reference, label) => {
     const [ns, key] = reference.split(".");
-    const pattern = new RegExp(`(?<![\\w$])${RegExp.escape(ns)}=[\\w$]+\\("([^"]+)"\\)`, "g");
-    return [single([...source.matchAll(pattern)], label)[1], key];
+    const pattern = new RegExp(
+      `(?<![\\w$.])${RegExp.escape(ns)}=(?:\\((?:[\\w$]+\\("[^"]+"\\),)+)?[\\w$]+\\("([^"]+)"\\)`,
+      "g",
+    );
+    return [singleRef(source, pattern, label), key];
   };
 
   const bindModuleRef = (name, [moduleId, exportKey]) => {
@@ -288,8 +291,11 @@
   const hook = (label, predicate, onExports, options = {}) =>
     registerEntry({ ...options, label, predicate, onExports });
 
+  const read = (label, predicate, onExports, options) =>
+    hook(label, predicate, onExports, { ...options, readOnly: true });
+
   const bind = (name, label, predicate, select, options = {}) =>
-    hook(
+    read(
       label,
       predicate,
       (exportsObject) => {
@@ -303,9 +309,11 @@
     );
 
   const bindFunctions = (exports, selectors) => {
+    const functions = {};
     for (const [name, select] of Object.entries(selectors)) {
-      native[name] = findExport(exports, name, matchFunction(select))[1];
+      functions[name] = findExport(exports, name, matchFunction(select))[1];
     }
+    Object.assign(native, functions);
   };
 
   const wrap = (label, predicate, select, createWrapper, options = {}) =>
@@ -319,8 +327,8 @@
   const wrapComponent = (label, predicate, rules, options = {}) => {
     const pairs = typeof rules[0] === "function" ? [rules] : rules;
     const entry = registerEntry({ ...options, label, predicate, rules: [] });
-    for (const [matchComponent, createWrapper, use] of pairs) {
-      entry.rules.push({ matchComponent, createWrapper, use, wrappers: new WeakMap() });
+    for (const [matchComponent, createWrapper] of pairs) {
+      entry.rules.push({ matchComponent, createWrapper, wrappers: new WeakMap() });
     }
     return entry;
   };
@@ -361,9 +369,8 @@
     let source;
     let current = type;
     for (const entry of record.entries) {
-      if (!entry.rules || entry.multi) continue;
+      if (!entry.rules || entry.multi || !isEntryEnabled(entry)) continue;
       for (const rule of entry.rules) {
-        if (!enabledRules.has(rule)) continue;
         source ??= Function.prototype.toString.call(type);
         if (rule.matchComponent(source, type)) {
           let wrapped = rule.wrappers.get(current);
@@ -444,11 +451,8 @@
   const isUserMessage = (s) =>
     s.includes('"user-message"') && /sentAtMs:[\w$]+\.sentAtMs\b/.test(s);
   const isMessageActions = (s) => s.includes("assistantItem:") && s.includes("copyText:");
-  const isTurnView = (s) =>
-    s.includes("favoriteSourceMessageIds:") &&
-    s.includes(".messageIds") &&
-    s.includes("imageItems:");
-  const isMessageModule = (s) => s.includes("getCopyHtml") && s.includes("sourcesAction:");
+  const isTurnView = (s) => s.includes("favoriteSourceMessageIds:") && s.includes(".messageIds");
+  const userMessageModule = (s) => s.includes("copyContentRef:") && isUserMessage(s);
 
   hook(
     "국제화 상태 모듈",
@@ -464,8 +468,7 @@
     registerNative,
   );
 
-  const readsScope = (s) =>
-    s.includes(".useMemo)") && s.includes(".chain=") && s.includes(".value=");
+  const readsScope = (s) => s.includes(".chain=") && s.includes(".value=");
   wrap(
     "상태 스코프 모듈",
     readsScope,
@@ -478,7 +481,8 @@
         } else if (
           scope.scope.__scopeBrand === "ComposerScope" &&
           scope.value.kind === "new" &&
-          scope.value.entrypoint === "home"
+          scope.value.entrypoint === "home" &&
+          native.routeScope
         ) {
           const route = scope.getOwnValue(native.routeScope);
           if (
@@ -499,10 +503,11 @@
     ["routeScope", "RouteScope"],
     ["composerScope", "ComposerScope"],
   ]) {
+    const label = JSON.stringify(brand);
     bind(
       name,
       brand,
-      (s) => s.includes(`)("${brand}",`),
+      (s) => s.includes(label),
       (v) => v?.__scopeBrand === brand,
       { raw: true },
     );
@@ -521,39 +526,52 @@
     },
   );
 
-  const isTurnsRender = (s) =>
-    s.includes("context_truncation_continuation:") && s.includes("getRenderTelemetry:");
-  hook(
-    "대화 콘텐츠 모듈",
-    (s) => isTurnsRender(s) && s.includes("isStreaming:(0,"),
-    (exportsObject, source) => {
-      const [, render] = findExport(exportsObject, "대화 콘텐츠 인터페이스", matchFunction(isTurnsRender));
-      native.turns = render;
-      const fnSource = render.toString();
-      const fieldPattern = (field) => {
-        const v = single([...fnSource.matchAll(new RegExp(`${field}:([\\w$]+)`, "g"))], field)[1];
-        return new RegExp(`(?<![\\w$.])${RegExp.escape(v)}=[\\w$]+\\(([\\w$]+\\.[\\w$]+),`, "g");
-      };
-      for (const [name, pattern] of [
-        ["currentNode", fieldPattern("current_node")],
-        ["mapping", fieldPattern("mapping")],
-        ["status", /isStreaming:\(0,[\w$.]+\)\([\w$]+\(([\w$]+\.[\w$]+),[\w$]+\)\)/g],
-      ]) {
-        bindModuleRef(
-          name,
-          imported(source, single([...fnSource.matchAll(pattern)], name)[1], name),
-        );
-      }
+  const turnState = (s) => s.includes('"branch"') && s.includes(".renderedTurns");
+  const branchState = read(
+    "대화 분기 상태",
+    turnState,
+    (exports, source) => {
+      const branch = singleRef(source, /([\w$]+)=[\w$]+\("branch"[,)]/g, "전체 분기");
+      native.turns = findExportBySymbol(exports, parseExports(source), branch, "전체 분기 내보내기");
     },
-    {
-      page: "chat",
-      use: (items) => items.copy || items.raw || items.details || items.info || items.approval,
-      provides: ["turns", "currentNode", "mapping", "status"],
-    },
+    { page: "chat", use: (items) => !items.details && items.copy, provides: ["turns"] },
   );
 
-  hook(
-    "会话标识模块",
+  for (const [name, field, use] of [
+    ["currentNode", "current_node", (items) => items.details && items.copy],
+    ["mapping", "mapping", (items) => items.raw || items.details || items.info],
+  ]) {
+    read(
+      `대화 상태 ${field}`,
+      turnState,
+      (_, source) => {
+        const value = singleRef(source, new RegExp(`${field}:([\\w$]+)`, "g"), field);
+        const selector = new RegExp(
+          `(?<![\\w$.])${RegExp.escape(value)}=[\\w$]+\\(([\\w$]+\\.[\\w$]+),`,
+          "g",
+        );
+        bindModuleRef(name, imported(source, singleRef(source, selector, field), field));
+      },
+      { page: "chat", use, provides: [name] },
+    );
+  }
+
+  read(
+    "대화 응답 상태",
+    turnState,
+    (_, source) => {
+      const status = singleRef(
+        directCalls(source),
+        /isStreaming:[\w$.]+\([\w$]+\(([\w$]+\.[\w$]+),/g,
+        "응답 상태",
+      );
+      bindModuleRef("status", imported(source, status, "응답 상태 가져오기"));
+    },
+    { page: "chat", use: (items) => items.approval, provides: ["status"] },
+  );
+
+  read(
+    "대화 ID 모듈",
     (s) => s.includes("serverConversationIds:") && s.includes('"missing_last_completion"'),
     (exportsObject, source) => {
       const [, sym] = single(
@@ -562,13 +580,13 @@
             /serverConversationIds:[\w$]+\}=[\w$]+[\s\S]*?let [\w$]+=[\w$]+\(([\w$]+),[\w$]+\);return/g,
           ),
         ],
-        "会话标识选择器",
+        "대화 ID 선택기",
       );
       native.serverId = findExportBySymbol(
         exportsObject,
         parseExports(source),
         sym,
-        "serverId 原生导出",
+        "serverId 네이티브 내보내기",
       );
     },
     {
@@ -577,6 +595,13 @@
       provides: ["serverId"],
     },
   );
+
+  const dotRoom = registerEntry({
+    label: "Dot 메시지 진입점",
+    predicate: (s) => s.includes(".DotConversationRoute") && s.includes("MessagingRoomView"),
+    page: "dot",
+    lazy: "MessagingRoomView",
+  });
 
   function installModuleInjection() {
     injectionStarted = true;
@@ -615,6 +640,8 @@
         }
       };
 
+      const needsBinding = (entry) => entry.onExports || entry.imports || entry.lazy;
+      const needsFactory = (entry) => entry.rules || needsBinding(entry);
       const inspect = () => {
         const ids =
           router?.state.matches.map(({ route }) => route.id) ??
@@ -634,28 +661,28 @@
           (e) => (e.page === undefined || e.page === page) && (!e.use || e.use(items, page)),
         );
         const pending = ids.filter((id) => !routeModules?.[id]);
-        const loading = pendingLoads > 0 && activeEntries.some((e) => e.id === undefined);
-        if (pending.length || loading) {
-          return { delivered: false, pending, loading, errors: [], refresh: [] };
-        }
+        if (pending.length)
+          return { delivered: false, pending, loading: pendingLoads > 0, errors: [], refresh: [] };
         const errors = [];
         const refresh = [];
         const unseen = [];
         for (const entry of activeEntries) {
+          if (entry.after && !entry.after.applied) continue;
           const feature = entry.use?.(items, page);
           const prefix = feature ? `${feature}：` : "";
           if (entry.error) errors.push(prefix + entry.error);
           else if (entry.id === undefined) errors.push(`${prefix}${entry.label}일치하는 결과 0개`);
           else if (entry.needsRefresh) refresh.push(feature || entry.label);
-          else if (((entry.onExports || entry.imports) && !entry.applied) || entry.pendingImports)
+          else if (entry.loadError)
+            pending.push(`${entry.label}（라우트 리소스 로드 실패: ${entry.loadError}）`);
+          else if ((needsBinding(entry) && !entry.applied) || entry.pendingImports)
             pending.push(prefix + entry.label);
-          else if (entry.rules?.some((rule) => (!rule.use || rule.use(items, page)) && !rule.seen))
-            unseen.push(prefix + entry.label);
+          else if (entry.rules?.some((rule) => !rule.seen)) unseen.push(prefix + entry.label);
         }
         return {
           delivered: true,
           pending,
-          loading: false,
+          loading: activeEntries.some((e) => e.loading),
           errors,
           refresh: [...new Set(refresh)],
           unseen,
@@ -679,13 +706,45 @@
         renderInjectionStatus();
       }
 
-      const needsFactory = (entry) => entry.onExports || entry.rules || entry.imports;
       const failed = (entry, error) => {
         entry.error = `${entry.label}후킹 실패:${error}`;
         schedule();
       };
 
+      const applyExports = (entry, exports, source) => {
+        if (!entry.onExports || entry.error) return;
+        try {
+          entry.onExports(exports, source);
+          entry.applied = true;
+        } catch (error) {
+          failed(entry, error);
+        }
+      };
+
+      const observeLoader = (entry, component) => {
+        const prefetch = (...args) => {
+          const promise = component.prefetch(...args);
+          entry.loadError = undefined;
+          entry.loading = true;
+          schedule();
+          // 原生 prefetch 会吸收加载异常，完成后由组件自身确认结果。
+          const settle = () => {
+            entry.loading = false;
+            entry.applied = component.isLoaded();
+            entry.error = entry.applied ? undefined : `${entry.label} 로드 실패`;
+            schedule();
+          };
+          promise.then(settle, settle);
+          return promise;
+        };
+        return new Proxy(component, {
+          get: (target, key, receiver) =>
+            key === "prefetch" ? prefetch : Reflect.get(target, key, receiver),
+        });
+      };
+
       const createRecordRequire = (record, active, source) => {
+        const loader = active.find((entry) => entry.lazy);
         const imports = new Map();
         for (const entry of active) {
           if (!entry.imports) continue;
@@ -693,7 +752,8 @@
             const changes = entry.imports(source);
             entry.pendingImports = changes.length;
             for (const [ref, descriptor] of changes) {
-              const [id, key] = imported(source, ref, entry.label);
+              const [id, key] = Array.isArray(ref) ? ref : imported(source, ref, entry.label);
+              if (id === undefined) throw new Error("의존 모듈을 찾을 수 없음");
               const list = imports.get(id) ?? [];
               imports.set(id, list);
               list.push({ key, descriptor, entry });
@@ -703,14 +763,29 @@
           }
         }
         const views = new Map();
+        const loadChunk = (...args) => {
+          const promise = require.e(...args);
+          promise.catch((error) => {
+            reportOperationFailure("라우트 리소스 로드", error);
+            if (!loader.applied && !loader.loading) {
+              loader.loadError = error;
+              schedule();
+            }
+          });
+          return promise;
+        };
         return new Proxy(configurableRequire, {
+          get: (target, key, receiver) =>
+            loader && key === "e" ? loadChunk : Reflect.get(target, key, receiver),
           apply(target, receiver, args) {
             const ns = Reflect.apply(target, receiver, args);
             const id = args[0];
             if (views.has(id)) return views.get(id);
             const rules = record.componentHooks && isElementFactoryHost(ns);
-            if (!rules && !imports.has(id)) return ns;
+            const component = loader && ns?.[loader.lazy];
+            if (!rules && !component && !imports.has(id)) return ns;
             const view = Object.create(ns);
+            if (component) defineValue(view, loader.lazy, observeLoader(loader, component));
             if (rules) {
               for (const key of ["jsx", "jsxs", "createElement"]) {
                 const raw = ns[key];
@@ -722,8 +797,14 @@
             }
             for (const { key, descriptor, entry } of imports.get(id) ?? []) {
               try {
-                if (!Object.hasOwn(ns, key)) throw new Error(`原生导出未找到：${key}`);
-                Object.defineProperty(view, key, descriptor(ns[key]));
+                const keys =
+                  typeof key === "function"
+                    ? findExport(ns, entry.label, matchFunction(key))[0]
+                    : [key];
+                for (const name of keys) {
+                  if (!Object.hasOwn(ns, name)) throw new Error(`네이티브 내보내기를 찾을 수 없음: ${name}`);
+                  Object.defineProperty(view, name, descriptor(ns[name]));
+                }
                 if (!--entry.pendingImports && !entry.onExports) entry.applied = true;
                 schedule();
               } catch (error) {
@@ -742,7 +823,7 @@
           record.componentHooks = active.some((e) => e.rules);
           const source = record.factory.toString();
           const req =
-            record.componentHooks || active.some((e) => e.imports)
+            record.componentHooks || active.some((e) => e.imports || e.lazy)
               ? createRecordRequire(record, active, source)
               : configurableRequire;
           const result = record.factory.call(this, module, exports, req);
@@ -752,34 +833,29 @@
                 defineGetter(module.exports, key, () => resolveRecordComponent(record, val));
             }
           }
-          for (const entry of active) {
-            if (!entry.onExports || entry.error) continue;
-            try {
-              entry.onExports(module.exports, source);
-              entry.applied = true;
-            } catch (error) {
-              failed(entry, error);
-            }
-          }
+          for (const entry of active) applyExports(entry, module.exports, source);
           schedule();
           return result;
         };
         return record.wrapped;
       };
 
-      const multiError = (entry) => `${entry.label}挂接失败：Error: ${entry.label}여러 모듈이 일치함`;
+      const multiError = (entry) => `${entry.label} 후킹 실패: Error: ${entry.label}여러 모듈이 일치함`;
 
+      const predicates = [...new Set(entries.map((entry) => entry.predicate))];
       const discover = (id, factory) => {
         if (registry.get(id)?.factory === factory) return rawModules[id];
         const source = factory.toString();
-        const matched = entries.filter((e) => e.predicate(source));
-        if (!matched.length) return factory;
+        const matches = predicates.filter((predicate) => predicate(source));
+        if (!matches.length) return factory;
+        const matched = entries.filter((entry) => matches.includes(entry.predicate));
         const record = { factory, entries: matched, components: new WeakMap(), schedule };
         registry.set(id, record);
         let needsIntercept = false;
         for (const entry of matched) {
           if (entry.id === undefined) entry.id = id;
-          else if (entry.id !== id) {
+          // JSX 调用方可以有多个，组件包装按实际函数复用。
+          else if (entry.id !== id && (!entry.rules || needsBinding(entry))) {
             entry.multi = true;
             if (isEntryEnabled(entry)) entry.error = multiError(entry);
           }
@@ -791,14 +867,11 @@
       };
 
       refreshModuleState = () => {
-        const previous = enabledRules;
+        const previous = enabledEntries;
         syncEnabledEntries();
+        for (const entry of entries) entry.needsRefresh = false;
         for (const [id, record] of registry) {
-          if (
-            record.entries.some((e) =>
-              e.rules?.some((r) => previous.has(r) !== enabledRules.has(r)),
-            )
-          ) {
+          if (record.entries.some((e) => e.rules && previous.has(e) !== isEntryEnabled(e))) {
             record.components = new WeakMap();
           }
           const cached = Object.hasOwn(require.c, id);
@@ -806,12 +879,12 @@
           for (const entry of record.entries) {
             const active = isEntryEnabled(entry) && needsFactory(entry);
             if (active && entry.multi) entry.error = multiError(entry);
-            if (!active || entry.multi) {
-              entry.needsRefresh = false;
-              continue;
-            }
+            if (!active || entry.multi) continue;
             enabled = true;
-            entry.needsRefresh = cached && (entry.rules ? !record.componentHooks : !entry.applied);
+            if (cached && entry.readOnly && !entry.applied)
+              applyExports(entry, require.c[id].exports, record.factory.toString());
+            entry.needsRefresh ||=
+              cached && !entry.lazy && (entry.rules ? !record.componentHooks : !entry.applied);
           }
           if (!cached) rawModules[id] = enabled ? wrapFactory(record) : record.factory;
         }
@@ -1157,7 +1230,7 @@
             catalog.modelConfigBySlug?.[slug] ||
             native.modelOptions(catalog).some((o) => o.slug === slug);
           if (known && !selected && !native.resolveModel(catalog, slug))
-            throw new Error("模型在当前目录中不可用");
+            throw new Error("현재 모델 카탈로그에서 사용할 수 없는 모델입니다.");
           const model = {
             slug,
             thinkingEffort: explicitEffort
@@ -1197,78 +1270,84 @@
       }
     };
 
-    const modelPicker = (s) =>
-      [...s.matchAll(/\{([^{}]*\bonThinkingEffortChange:[^{}]*)\}=[\w$]+/g)].some(([, props]) =>
-        ["models:", "selectedModel:", "onModelChange:", "isTppConversation:"].every((p) =>
-          props.includes(p),
-        ),
+    const observeModel = (fn, ready, Observer) =>
+      observeComponent(fn, (props) =>
+        native.useScope && native.routeScope && ready() ? el(Observer, props) : null,
       );
+
+    const modelPicker = (s) =>
+      s.includes("onThinkingEffortChange:") &&
+      s.includes("selectedModel:") &&
+      s.includes("onModelChange:");
     wrap("모델 컨트롤 모듈", modelPicker, modelPicker, (fn) =>
-      observeComponent(fn, (props) => {
-        const scope = native.useScope(native.composerScope);
-        const models = native.useMemo(() => {
-          const catalog = new Map();
-          for (const [slug, m] of Object.entries(props.models?.modelConfigBySlug ?? {})) {
-            catalog.set(slug, {
-              slug,
-              title: m.title ?? slug,
-              thinkingEfforts: (m.thinkingEfforts ?? []).map((e) => e.thinking_effort),
-            });
-          }
-          for (const opt of native.modelOptions(props.models)) {
-            let m = catalog.get(opt.slug);
-            if (!m) {
-              catalog.set(
-                opt.slug,
-                (m = {
-                  slug: opt.slug,
-                  title: opt.modelTitle ?? opt.title ?? opt.slug,
-                  thinkingEfforts: [],
-                }),
-              );
+      observeModel(
+        fn,
+        () => native.composerScope && native.modelOptions && native.resolveModel,
+        (props) => {
+          const scope = native.useScope(native.composerScope);
+          const models = native.useMemo(() => {
+            const catalog = new Map();
+            for (const [slug, m] of Object.entries(props.models?.modelConfigBySlug ?? {})) {
+              catalog.set(slug, {
+                slug,
+                title: m.title ?? slug,
+                thinkingEfforts: (m.thinkingEfforts ?? []).map((e) => e.thinking_effort),
+              });
             }
-            if (opt.thinkingEffort != null && !m.thinkingEfforts.includes(opt.thinkingEffort)) {
-              m.thinkingEfforts.push(opt.thinkingEffort);
+            for (const opt of native.modelOptions(props.models)) {
+              let m = catalog.get(opt.slug);
+              if (!m) {
+                catalog.set(
+                  opt.slug,
+                  (m = {
+                    slug: opt.slug,
+                    title: opt.modelTitle ?? opt.title ?? opt.slug,
+                    thinkingEfforts: [],
+                  }),
+                );
+              }
+              if (opt.thinkingEffort != null && !m.thinkingEfforts.includes(opt.thinkingEffort)) {
+                m.thinkingEfforts.push(opt.thinkingEffort);
+              }
             }
-          }
-          return [...catalog.values()];
-        }, [props.models]);
-        useControl(scope, {
-          kind: "chat",
-          active: true,
-          conversationId: props.conversationId,
-          selectedModel: props.selectedModel,
-          isWorkConversation: props.isTppConversation,
-          catalog: props.models,
-          models,
-          loading: Boolean(props.isLoading),
-          sourceError: props.isError ? "모델 목록 불러오기 실패" : null,
-          onModelChange: props.onModelChange,
-          onThinkingEffortChange: props.onThinkingEffortChange,
-        });
-        return null;
-      }),
+            return [...catalog.values()];
+          }, [props.models]);
+          useControl(scope, {
+            kind: "chat",
+            active: true,
+            conversationId: props.conversationId,
+            selectedModel: props.selectedModel,
+            isWorkConversation: props.isTppConversation,
+            catalog: props.models,
+            models,
+            loading: Boolean(props.isLoading),
+            sourceError: props.isError ? "모델 목록 불러오기 실패" : null,
+            onModelChange: props.onModelChange,
+            onThinkingEffortChange: props.onThinkingEffortChange,
+          });
+          return null;
+        },
+      ),
     );
 
-    const threadSettingsRe = /([\w$]+)=\(0,[\w$]+\.[\w$]+\)\("modelSettings"\)/;
-    hook(
+    read(
       "작업 모델 상태 모듈",
-      (s) => threadSettingsRe.test(s),
+      (s) => s.includes('("modelSettings"'),
       (exportsObject, source) => {
-        const settings = source.match(threadSettingsRe)[1];
-        const hostRe = new RegExp(
-          `${RegExp.escape(settings)},\\{hostId:[^{}]*?\\(([\\w$.]+),[\\w$]+\\),threadId:`,
-          "g",
+        const settings = singleRef(
+          directCalls(source),
+          /([\w$]+)=[\w$.]+\("modelSettings"[,)]/g,
+          "작업 모델 설정",
         );
-        const host = single([...source.matchAll(hostRe)], "작업 호스트 상태")[1];
-        const getters = parseExports(source);
-        native.threadHost = findExportBySymbol(exportsObject, getters, host, "threadHost 原生导出");
+        const host = singleRef(source, /hostId:[\w$]+\(([\w$]+\.[\w$]+),/g, "작업 호스트 상태");
+        const hostRef = imported(source, host, "작업 호스트 가져오기");
         native.threadSettings = findExportBySymbol(
           exportsObject,
-          getters,
+          parseExports(source),
           settings,
-          "threadSettings 原生导出",
+          "threadSettings 네이티브 내보내기",
         );
+        bindModuleRef("threadHost", hostRef);
       },
       { page: "dot", provides: ["threadHost", "threadSettings"] },
     );
@@ -1295,45 +1374,50 @@
       (s) => s.includes("AeonMessagingRoomView:"),
       "AeonMessagingRoomView",
       (fn) =>
-        observeComponent(fn, (props) => {
-          const scope = native.useScope(native.routeScope);
-          const conversationId = props.conversationId ?? null;
-          const active = props.active && conversationId !== null;
-          const hostId = native.useValue(native.threadHost, conversationId);
-          const key = native.useMemo(
-            () => (active ? { hostId, threadId: conversationId } : null),
-            [active, hostId, conversationId],
-          );
-          const settings = native.useValue(native.threadSettings, key);
-          const model = settings?.model?.trim() || null;
-          const extra = native.useMemo(() => new Set(model ? [model] : []), [model]);
-          const catalog = native.useThreadModels({
-            hostId,
-            enabled: active,
-            additionalAvailableModels: extra,
-          });
-          const models = native.useMemo(
-            () =>
-              (catalog.data?.models ?? []).map((item) => ({
-                slug: item.model,
-                title: item.displayName,
-                thinkingEfforts: item.supportedReasoningEfforts.map((e) => e.reasoningEffort),
-              })),
-            [catalog.data],
-          );
-          useControl(scope, {
-            kind: "dot",
-            active,
-            conversationId,
-            hostId,
-            selectedModel: { slug: model, thinkingEffort: settings?.reasoningEffort },
-            models,
-            loading: catalog.isPending,
-            sourceError: catalog.error ? String(catalog.error) : null,
-          });
-          return null;
-        }),
-      { page: "dot" },
+        observeModel(
+          fn,
+          () =>
+            native.useValue && native.threadSettings && native.threadHost && native.useThreadModels,
+          (props) => {
+            const scope = native.useScope(native.routeScope);
+            const conversationId = props.conversationId ?? null;
+            const active = props.active && conversationId !== null;
+            const hostId = native.useValue(native.threadHost, conversationId);
+            const key = native.useMemo(
+              () => (active ? { hostId, threadId: conversationId } : null),
+              [active, hostId, conversationId],
+            );
+            const settings = native.useValue(native.threadSettings, key);
+            const model = settings?.model?.trim() || null;
+            const extra = native.useMemo(() => new Set(model ? [model] : []), [model]);
+            const catalog = native.useThreadModels({
+              hostId,
+              enabled: active,
+              additionalAvailableModels: extra,
+            });
+            const models = native.useMemo(
+              () =>
+                (catalog.data?.models ?? []).map((item) => ({
+                  slug: item.model,
+                  title: item.displayName,
+                  thinkingEfforts: item.supportedReasoningEfforts.map((e) => e.reasoningEffort),
+                })),
+              [catalog.data],
+            );
+            useControl(scope, {
+              kind: "dot",
+              active,
+              conversationId,
+              hostId,
+              selectedModel: { slug: model, thinkingEffort: settings?.reasoningEffort },
+              models,
+              loading: catalog.isPending,
+              sourceError: catalog.error ? String(catalog.error) : null,
+            });
+            return null;
+          },
+        ),
+      { page: "dot", after: dotRoom },
     );
 
     const isConvOrigin = (s) =>
@@ -1379,25 +1463,22 @@
       { page: "home", use: (items) => items.model },
     );
 
+    const parsesCatalog = (s) =>
+      s.includes("modelConfigBySlug:") &&
+      s.includes("internalOptions:") &&
+      s.includes("workspaceModelPolicy:");
     hook(
-      "模型目录模块",
-      (s) => s.includes("workspace_model_policy") && s.includes("modelConfigBySlug"),
+      "모델 카탈로그 모듈",
+      parsesCatalog,
       (exports) => {
         bindFunctions(exports, {
-          modelOptions: (s) => /^[^{]*\{return [\w$]+\([\w$]+\)\.flat\(\)\}$/.test(s),
-          resolveModel: (s, fn) =>
-            fn.length === 2 &&
-            s.includes("defaultThinkingEffortByModelSlug") &&
-            s.includes(".isAvailable") &&
-            s.includes("versionId:"),
+          modelOptions: (s) => /return [^;{}]+\.flat\(\)/.test(s),
+          resolveModel: (s) => s.includes("option:") && s.includes("versionId:"),
         });
         wrapExport(
           exports,
-          "目录解析",
-          (s) =>
-            s.includes("modelConfigBySlug:") &&
-            s.includes("internalOptions:") &&
-            s.includes("workspaceModelPolicy:"),
+          "카탈로그 파싱",
+          parsesCatalog,
           (fn) =>
             function (...args) {
               return extendModels(fn.apply(this, args));
@@ -1615,14 +1696,14 @@
           if (!text) return "";
           const sender =
             m.role === "system"
-              ? "系统"
+              ? "시스템"
               : m.role === "assistant"
                 ? "어시스턴트"
                 : m.self
                   ? "사용자"
                   : room?.members.find((member) => member.id === m.senderId)?.name ||
                     m.senderName ||
-                    "参与者";
+                    "참여자";
           return `「${sender}」\n${text}`;
         })
         .filter(Boolean);
@@ -1723,7 +1804,7 @@
       const scope = shared.appScope;
       if (!conv) throw new Error("현재 대화가 아직 로드되지 않음");
       if (!scope && (includeDetails || !conv.turns)) throw new Error("현재 대화 상태가 아직 로드되지 않음");
-      if (!includeDetails) return conv.turns ?? native.turns(scope.get, conv.id);
+      if (!includeDetails) return conv.turns ?? scope.get(native.turns, conv.id);
       const mapping = scope.get(native.mapping, conv.id);
       const currentNode = scope.get(native.currentNode, conv.id);
       const turns = [];
@@ -1880,7 +1961,7 @@
       (...buttons) =>
       (_, source) => {
         for (const [name, match] of buttons) {
-          const ref = single([...new Set(Array.from(source.matchAll(match), (m) => m[1]))], name);
+          const ref = singleRef(source, match, name);
           bindModuleRef(name, imported(source, ref, name));
         }
       };
@@ -1910,11 +1991,11 @@
     );
     const isCopyButton = (s) =>
       s.includes('"CopyButton.copyTooltip"') && s.includes("renderButton:");
-    bind("copyButton", "原生复制按钮", isCopyButton, isCopyButton, { use: usesCopy });
+    bind("copyButton", "네이티브 복사 버튼", isCopyButton, isCopyButton, { use: usesCopy });
     const clipboard = (s) => s.includes('"copy-to-clipboard-error"') && s.includes("ClipboardItem");
     const writesClipboard = (s) =>
       s.includes("clipboard.write(") && s.includes("clipboard.writeText(");
-    bind("writeClipboard", "消息剪贴板接口", clipboard, writesClipboard, { use: usesCopy });
+    bind("writeClipboard", "메시지 클립보드 인터페이스", clipboard, writesClipboard, { use: usesCopy });
 
     const isDotController = (s) => /\{[^{}]*\bsubscribeToUpdates:[^{}]*\}=[\w$]+/.test(s);
     wrap(
@@ -1930,7 +2011,7 @@
           });
           queueMicrotask(() => copyButton.signal.notify());
         }),
-      { page: "dot", use: usesCopy },
+      { page: "dot", use: usesCopy, after: dotRoom },
     );
 
     wrapComponent(
@@ -1955,7 +2036,7 @@
               onCopy: (event) => {
                 const text = dotText(message);
                 if (text) return native.writeClipboard(text, event);
-                dotControllers.get(room.id).services.notify("这条消息没有可复制的文字");
+                dotControllers.get(room.id).services.notify("이 메시지에는 복사할 텍스트가 없습니다.");
                 return false;
               },
             });
@@ -1969,7 +2050,7 @@
           },
         ],
       ],
-      { page: "dot", use: usesCopy },
+      { page: "dot", use: usesCopy, after: dotRoom },
     );
 
     function fillDotSlot(node, fill) {
@@ -2029,6 +2110,7 @@
       ],
       {
         page: "dot",
+        after: dotRoom,
         use: usesCopy,
         onExports: bindButtons(toolbarButton, [
           "dotControl",
@@ -2042,8 +2124,9 @@
 
     const formatsDotText = (s) =>
       s.includes(".preview") && s.includes(".attachments.filter(") && s.includes(".lex(");
-    bind("dotText", "Dot 消息正文模块", formatsDotText, formatsDotText, {
+    bind("dotText", "Dot 메시지 본문 모듈", formatsDotText, formatsDotText, {
       page: "dot",
+      after: dotRoom,
       use: usesCopy,
     });
 
@@ -2053,40 +2136,33 @@
       page: "chat",
       use: (items) => items.early || usesFormattedCopy(items),
     });
-    hook(
-      "消息引用解析模块",
+    read(
+      "메시지 참조 파싱 모듈",
       copyFactory,
       (_, source) => {
-        const parse = single(
-          [
-            ...source.matchAll(
-              /\(0,([\w$.]+)\)\([\w$]+\.content,\{extensions:\[\(0,([\w$.]+)\)\(\)\],mdastExtensions:\[\(0,([\w$.]+)\)\(\)\]\}\)/g,
-            ),
-          ],
-          "原生 Markdown 解析",
-        );
-        const resolve = single(
-          [...source.matchAll(/\(0,([\w$.]+)\)\([\w$]+\.attributes,[\w$]+\.contentReferences\)/g)],
-          "原生引用解析",
-        )[1];
-        const tokens = single(
-          [...source.matchAll(/\(0,([\w$.]+)\)\([\w$]+,[\w$]+\.content,[\w$]+,[\w$]+\)/g)],
-          "原生引用节点",
-        )[1];
-        const get = (ref, label) => {
-          const [moduleId, key] = imported(source, ref, label);
+        const calls = directCalls(source);
+        const get = (pattern, label) => {
+          const [moduleId, key] = imported(source, singleRef(calls, pattern, label), label);
           return runtimeRequire(moduleId)[key];
         };
-        const parseMarkdown = get(parse[1], "Markdown parser");
-        const directiveSyntax = get(parse[2], "Directive syntax");
-        const directiveMdast = get(parse[3], "Directive mdast");
-        native.referenceTokens = get(tokens, "Reference nodes");
-        native.resolveReference = get(resolve, "Reference resolver");
-        native.parseMarkdown = (content) =>
-          parseMarkdown(content, {
-            extensions: [directiveSyntax()],
-            mdastExtensions: [directiveMdast()],
-          });
+        const parse = get(
+          /([\w$]+\.[\w$]+)\([\w$]+\.content,\{[^{}]*mdastExtensions:/g,
+          "Markdown 파싱",
+        );
+        const syntax = get(/\bextensions:\[([\w$]+\.[\w$]+)\(\)/g, "지시문 문법");
+        const mdast = get(/\bmdastExtensions:\[([\w$]+\.[\w$]+)\(\)/g, "지시문 노드");
+        Object.assign(native, {
+          referenceTokens: get(
+            /([\w$]+\.[\w$]+)\([\w$]+,[\w$]+\.content,[\w$]+,[\w$]+\)/g,
+            "참조 노드",
+          ),
+          resolveReference: get(
+            /([\w$]+\.[\w$]+)\([\w$]+\.attributes,[\w$]+\.contentReferences\)/g,
+            "참조 파싱",
+          ),
+          parseMarkdown: (content) =>
+            parse(content, { extensions: [syntax()], mdastExtensions: [mdast()] }),
+        });
       },
       {
         page: "chat",
@@ -2095,36 +2171,19 @@
       },
     );
 
-    hook(
+    read(
       "콘텐츠 참조 모듈",
       (s) => s.includes('"chatgpt-content-reference"') && s.includes("content_references_by_file:"),
-      (exports) => {
-        native.referenceSources = findExport(
-          exports,
-          "引用来源",
-          matchFunction((s) => s.includes(".fallback_items") && s.includes(".sources")),
-        )[1];
-        native.referenceText = findExport(
-          exports,
-          "引用标题",
-          matchFunction(
-            (s) =>
-              s.includes(".alt") &&
-              s.includes(".prompt_text") &&
-              s.indexOf(".alt") < s.indexOf(".title"),
-          ),
-        )[1];
-        native.referenceUrl = findExport(
-          exports,
-          "引用地址",
-          matchFunction((s) => s.includes(".cloud_doc_url") && s.includes(".source_url")),
-        )[1];
-        native.markerText = findExport(
-          exports,
-          "引用标记文本",
-          matchFunction((s) => s.includes(".payload.length")),
-        )[1];
-      },
+      (exports) =>
+        bindFunctions(exports, {
+          referenceSources: (s) => s.includes(".fallback_items") && s.includes(".sources"),
+          referenceText: (s) =>
+            s.includes('"prompt_text"') &&
+            s.includes('"alt"') &&
+            s.indexOf('"alt"') < s.indexOf('"title"'),
+          referenceUrl: (s) => s.includes('"cloud_doc_url"') && s.includes('"source_url"'),
+          markerText: (s) => s.includes(".payload.length"),
+        }),
       {
         page: "chat",
         use: usesFormattedCopy,
@@ -2132,72 +2191,73 @@
       },
     );
 
-    hook(
-      "富文本消息模块",
+    bind(
+      "fallbackMarkdown",
+      "서식 있는 메시지 모듈",
       (s) => s.includes("fallbackMarkdownVersion:"),
-      (exports) => {
-        native.fallbackMarkdown = findExport(
-          exports,
-          "서식 있는 텍스트의 Markdown",
-          matchFunction((s) => s.includes(".data?.model_dil_v2.fallbackMarkdown")),
-        )[1];
-      },
-      { page: "chat", use: usesFormattedCopy, provides: ["fallbackMarkdown"] },
+      (s) => s.includes(".model_dil_v2.fallbackMarkdown"),
+      { page: "chat", use: usesFormattedCopy },
     );
 
-    hook(
+    const serializesLink = (s) =>
+      s.includes('type:"link"') && s.includes('type:"text"') && s.includes("resourceLink:");
+    read(
       "Markdown 직렬화 모듈",
-      (s) => s.includes("resourceLink:!0") && /\(0,[\w$.]+\)\(\{type:"link"/.test(s),
+      serializesLink,
       (exports, source) => {
-        native.markdownLink = findExport(
-          exports,
-          "Markdown 链接序列化",
-          matchFunction((s) => s.includes("resourceLink:!0") && s.includes('type:"link"')),
-        )[1];
-        const serializer = single(
-          [...native.markdownLink.toString().matchAll(/\(0,([\w$.]+)\)\(\{type:"link"/g)],
-          "Markdown 序列化函数",
-        )[1];
-        const [moduleId, key] = imported(source, serializer, "Markdown 직렬화 모듈");
-        native.markdown = runtimeRequire(moduleId)[key];
+        const [, link] = findExport(exports, "Markdown 링크 직렬화", matchFunction(serializesLink));
+        const serializer = singleRef(
+          directCalls(link.toString()),
+          /([\w$]+\.[\w$]+)\(\{[^{}]*\btype:"link"/g,
+          "Markdown 직렬화 함수",
+        );
+        bindModuleRef("markdown", imported(source, serializer, "Markdown 직렬화 모듈"));
+        native.markdownLink = link;
       },
       { page: "chat", use: usesFormattedCopy, provides: ["markdown", "markdownLink"] },
     );
 
     bind(
       "codeContent",
-      "代码块模块",
+      "코드 블록 모듈",
       (s) => s.includes("has_redundant_fences:") && s.includes('?.type==="code"'),
       (s) => s.includes("has_redundant_fences:"),
       { page: "chat", use: usesFormattedCopy },
     );
 
-    hook(
-      "메시지 데이터 모듈",
-      (s) =>
-        s.includes("is_visually_hidden_from_conversation") && s.includes(".search_model_queries"),
+    const messageData = (s) =>
+      s.includes(".current_node") &&
+      s.includes(".mapping[") &&
+      s.includes(".parts") &&
+      s.includes(".text");
+    bind(
+      "messageContent",
+      "메시지 본문 인터페이스",
+      messageData,
+      (s) => s.includes(".content") && s.includes(".parts") && s.includes(".text"),
+      { page: "chat", use: (items) => items.raw || items.details },
+    );
+    read(
+      "메시지 분기 순회",
+      messageData,
       (exports, source) => {
-        const walk = single(
-          [
-            ...source.matchAll(
-              /function ([\w$]+)\([\w$]+,[\w$]+\)\{let [\w$]+=\[\],[\w$]+=new Set,[\w$]+=[\w$]+\.current_node/g,
-            ),
-          ],
-          "会话分支遍历",
-        )[1];
+        const walk = singleRef(
+          source,
+          /function ([\w$]+)\([^)]*\)\{[^{}]*\.current_node\b/g,
+          "대화 분기 순회",
+        );
         bindFunctions(exports, {
-          branchMessages: (s) => new RegExp(`return ${RegExp.escape(walk)}\\([\\w$]+\\)}`).test(s),
-          turnMessages: (s) => s.includes('"user"===') && s.includes(`return ${walk}(`),
-          messageContent: (s) => s.includes(".parts.map(") && s.includes(".text"),
-          searchQueries: (s) => s.includes(".search_model_queries"),
+          branchMessages: (s) => new RegExp(`return ${RegExp.escape(walk)}\\([\\w$]+\\)`).test(s),
+          turnMessages: (s) => s.includes('"user"') && s.includes(`return ${walk}(`),
         });
       },
-      {
-        page: "chat",
-        use: (items) => items.raw || items.details,
-        provides: ["branchMessages", "turnMessages", "messageContent", "searchQueries"],
-      },
+      { page: "chat", use: (items) => items.details, provides: ["branchMessages", "turnMessages"] },
     );
+    const readsSearchQueries = (s) => s.includes(".search_model_queries");
+    bind("searchQueries", "메시지 검색어", readsSearchQueries, readsSearchQueries, {
+      page: "chat",
+      use: (items) => items.details,
+    });
 
     bind(
       "renderMessage",
@@ -2211,34 +2271,36 @@
     );
 
     wrapComponent(
-      "消息复制入口",
-      (s) => isMessageModule(s) && isUserMessage(s) && isMessageActions(s),
+      "사용자 메시지 복사 진입점",
+      userMessageModule,
       [
-        [
-          isUserMessage,
-          (fn) => (props) =>
-            userCopyCtx.provide(
-              { item: props.item, conversationId: props.conversationId },
-              el(fn, props),
-            ),
-          usesRawCopy,
-        ],
-        [
-          isMessageActions,
-          (fn) => (props) => {
-            const key = `${props.conversationId}:${props.assistantItem?.messageId}`;
-            const getText = props.getCopyText;
-            native.useLayoutEffect(() => {
-              if (!props.assistantItem || !getText) return;
-              mountedCopy.set(key, getText);
-              return () => {
-                if (mountedCopy.get(key) === getText) mountedCopy.delete(key);
-              };
-            }, [key, getText, props.assistantItem]);
-            const result = fn(props);
-            return result && shared.assistantActionsCtx.provide(props, result);
-          },
-        ],
+        isUserMessage,
+        (fn) => (props) =>
+          userCopyCtx.provide(
+            { item: props.item, conversationId: props.conversationId },
+            el(fn, props),
+          ),
+      ],
+      { page: "chat", use: usesRawCopy },
+    );
+    wrapComponent(
+      "어시스턴트 응답 진입점",
+      isTurnView,
+      [
+        isMessageActions,
+        (fn) => (props) => {
+          const key = `${props.conversationId}:${props.assistantItem?.messageId}`;
+          const getText = props.getCopyText;
+          native.useLayoutEffect(() => {
+            if (!props.assistantItem || !getText) return;
+            mountedCopy.set(key, getText);
+            return () => {
+              if (mountedCopy.get(key) === getText) mountedCopy.delete(key);
+            };
+          }, [key, getText, props.assistantItem]);
+          const result = fn(props);
+          return result && shared.assistantActionsCtx.provide(props, result);
+        },
       ],
       {
         page: "chat",
@@ -2247,8 +2309,7 @@
     );
 
     const isUserCopyButton = (s) =>
-      s.includes('surface:"user_message"') &&
-      /\(0,[\w$]+\.[\w$]+\)\([\w$]+,[\w$]+\)\.then\(/.test(s);
+      s.includes('surface:"user_message"') && s.includes("copyContentRef:");
     wrapComponent(
       "사용자 메시지 복사 버튼",
       isUserCopyButton,
@@ -2275,7 +2336,7 @@
     );
 
     wrap(
-      "剪贴板模块",
+      "클립보드 모듈",
       clipboard,
       writesClipboard,
       (fn) =>
@@ -2341,36 +2402,32 @@
     });
 
     const editorThreshold = /Math\.max\([^)]+\)>=([\w$.]+)&&[\w$]+\.emit\("pasted-text",/g;
-    const observer =
-      /\(0,([\w$.]+)\)\([\w$]+,([\w$]+=>\(0,[\w$.]+\)\([\w$]+,[\w$]+\.view\.state\.doc\.content\.size\)),"document"\)/g;
     const usesAttachments = (items) => pasteMode !== "text" && items.paste;
+    const settings = registerEntry({
+      label: "붙여넣기 설정 인터페이스",
+      predicate: (s) => s.includes(".useStatsigClient") && s.includes(".client"),
+      use: usesAttachments,
+    });
 
     registerEntry({
-      label: "粘贴附件处理模块",
+      label: "첨부파일 붙여넣기 처리 모듈",
       predicate: (s) =>
         s.includes('"paste-file-support"') &&
         s.includes(".addPastedTextHandler(") &&
         s.includes(".view.state.doc.content.size"),
       use: usesAttachments,
       imports(source) {
-        const [, observe, select] = single([...source.matchAll(observer)], "编辑器长度订阅");
-        const [, threshold] = single(
-          [...source.matchAll(/\.get\("paste-threshold",([\w$.]+)\)/g)],
-          "附件阈值",
+        const calls = directCalls(source);
+        const observe = singleRef(
+          calls,
+          /([\w$]+\.[\w$]+)\([\w$]+,[\w$]+=>[\w$.]+\([\w$]+,[\w$]+\.view\.state\.doc\.content\.size\),"document"\)/g,
+          "편집기 길이 구독",
         );
-        const at = source.indexOf('"paste-file-support"');
-        const setup = source.slice(source.lastIndexOf("uploadReadiness:", at), at);
-        const [, client] = single(
-          [...setup.matchAll(/=\(0,([\w$.]+)\)\(\),\{authMethod:/g)],
-          "粘贴设置",
-        );
-        const [, restore] = single(
-          [
-            ...source.matchAll(
-              /pastedText:\{[^;]*?text:\(0,([\w$.]+)\)\([\w$]+\.length\)\?[\w$]+:void 0/g,
-            ),
-          ],
-          "粘贴回填",
+        const threshold = singleRef(source, /\.get\("paste-threshold",([\w$.]+)\)/g, "첨부파일 임계값");
+        const restore = singleRef(
+          calls,
+          /pastedText:\{[^;]*?text:([\w$.]+)\(([\w$]+)\.length\)\?\2:void 0/g,
+          "붙여넣기 반영",
         );
         let minimum;
         const clients = new WeakMap();
@@ -2379,7 +2436,12 @@
             observe,
             (fn) => ({
               value(controller, read, ...args) {
-                if (controller && read.toString() === select) limits.set(controller.view, read);
+                if (
+                  controller &&
+                  args[0] === "document" &&
+                  read.toString().includes(".view.state.doc.content.size")
+                )
+                  limits.set(controller.view, read);
                 return fn(controller, read, ...args);
               },
             }),
@@ -2393,7 +2455,7 @@
           ],
           [restore, (fn) => ({ value: (len) => fn(attaching ? Math.max(minimum, len) : len) })],
           [
-            client,
+            [settings.id, (s) => s.includes(".client")],
             (useClient) => ({
               value(...args) {
                 const raw = useClient(...args);
@@ -2492,7 +2554,7 @@
       {
         use: (items) => items.paste,
         imports(source) {
-          const [, ref] = single([...source.matchAll(editorThreshold)], "粘贴事件阈值");
+          const [, ref] = single([...source.matchAll(editorThreshold)], "붙여넣기 이벤트 임계값");
           return [[ref, (value) => ({ get: () => (filtering ? 1 : value) })]];
         },
       },
@@ -2724,8 +2786,8 @@
         ),
     };
     wrapComponent(
-      "用户消息时间",
-      (s) => isMessageModule(s) && isUserMessage(s),
+      "사용자 메시지 시간",
+      userMessageModule,
       [
         isUserMessage,
         (fn) => {
@@ -2788,24 +2850,30 @@
       );
     };
 
-    wrap(
-      "턴 액션 바 조건 모듈",
-      (s) => s.includes(".suppressTurnActions") && /"in_progress"!==[\w$]+\.status/.test(s),
-      (s) => s.includes(".suppressTurnActions"),
-      (fn) =>
-        function (turn) {
-          if (fn.call(this, turn)) return true;
-          if (!earlyActions.get() || !turn || turn.suppressTurnActions === true) return false;
-          if (shared.messageInfo.get()) return true;
-          return (turn.items ?? []).some(
-            (item) =>
-              (item?.type === "generated-image" && item.src != null) ||
-              (item?.type === "assistant-message" &&
-                (item.completed === true || Boolean(native.messageText?.(item).trim()))),
-          );
-        },
-      { page: "chat", use: usesEarly },
-    );
+    registerEntry({
+      label: "턴 액션 바 조건",
+      predicate: isTurnView,
+      page: "chat",
+      use: usesEarly,
+      imports: () => [
+        [
+          [branchState.id, (s) => s.includes(".suppressTurnActions")],
+          (fn) => ({
+            value(turn) {
+              if (fn.call(this, turn)) return true;
+              if (!earlyActions.get() || !turn || turn.suppressTurnActions === true) return false;
+              if (shared.messageInfo.get()) return true;
+              return (turn.items ?? []).some(
+                (item) =>
+                  (item?.type === "generated-image" && item.src != null) ||
+                  (item?.type === "assistant-message" &&
+                    (item.completed === true || Boolean(native.messageText?.(item).trim()))),
+              );
+            },
+          }),
+        ],
+      ],
+    });
 
     const actionRowProps = (s) =>
       s.includes("getCopyText:") &&
@@ -2825,7 +2893,7 @@
               : "";
           const customCopy = shared.useAssistantCopy(context);
           const showInfo = shared.messageInfo.use() && context;
-          if (!earlyEnabled && !customCopy && !showInfo) return el(fn, props);
+          if (!context || (!earlyEnabled && !customCopy && !showInfo)) return el(fn, props);
           return el(fn, {
             ...props,
             ...(showInfo
@@ -2877,7 +2945,7 @@
 
     wrapComponent(
       "메시지 작업 모듈",
-      (s) => isMessageModule(s) && isMessageActions(s) && isTurnView(s),
+      isTurnView,
       [
         [
           isMessageActions,
@@ -2896,6 +2964,7 @@
             if (
               !earlyActions.get() ||
               !result ||
+              props.turn.suppressTurnActions ||
               props.turnActions !== undefined ||
               [result.props.children].flat().some(containsActions)
             ) {
@@ -2935,147 +3004,119 @@
     const branchHrefCtx = createLazyContext();
 
     const valueOf = (source, ref) => {
-      const [id, key] = imported(source, ref, "侧栏导航导入");
+      const [id, key] = imported(source, ref, "사이드바 탐색 가져오기");
       let value = runtimeRequire(id)[key];
       for (const part of ref.split(".").slice(2)) value = value?.[part];
       return value;
     };
 
-    hook(
-      "侧栏入口模块",
-      (s) => s.includes("topLevelDestinationIds:") && s.includes("availableDestinations:"),
-      (_, source) => {
-        const [, context] = single(
-          [
-            ...source.matchAll(
-              /\.jsxs\)\(([\w$]+\.[\w$]+),\{value:[\w$]+,children:\[[\w$]+,[\w$]+\]/g,
-            ),
-          ],
-          "侧栏入口上下文",
+    read(
+      "사이드바 라이브러리 탐색 모듈",
+      (s) =>
+        s.includes('"library"') &&
+        s.includes('"sites"') &&
+        s.includes('"automations"') &&
+        s.includes('"sidebar"'),
+      (exports, source) => {
+        const find = (name) =>
+          directCalls(
+            findExport(
+              exports,
+              name,
+              matchFunction((s) => s.includes(`"${name}"`)),
+            )[1].toString(),
+          );
+        const [, format, location] = single(
+          [...find("library").matchAll(/([\w$.]+)\([\w$]+\?\?([\w$.]+)\([\w$]+\),"sidebar"\)/g)],
+          "라이브러리 브라우저 주소",
         );
-        native.sidebarContext = valueOf(source, context);
-        const callers = new Set(
-          [...source.matchAll(/(?<![\w$.])([\w$]+)\("\/[^"]*",\{state:/g)].map((m) => m[1]),
+        const [, flag, space, base] = single(
+          [...find("sites").matchAll(/\.get\(([\w$.]+)\)\)*\?([\w$.]+):"(\/[^"]+)"/g)],
+          "사이트 브라우저 주소",
         );
-        const hooks = [...source.matchAll(/(?<![\w$.])([\w$]+)=\(0,([\w$]+\.[\w$]+)\)\(\)/g)];
-        const navigate = single(
-          [...new Set(hooks.filter((m) => callers.has(m[1])).map((m) => m[2]))],
-          "侧栏导航接口",
-        );
-        const aliases = hooks
-          .filter((m) => m[2] === navigate)
-          .map((m) => RegExp.escape(m[1]))
-          .join("|");
-        const call = new RegExp(
-          "(?<![\\w$.])(?:" +
-            aliases +
-            ')\\((?:"(/[^"\\\\]*)"|([\\w$]+(?:\\.[\\w$]+)+)|`\\$\\{([\\w$.]+)\\}([^`$]*)`)(?=[,)])',
-        );
-        native.destinationHref = (item) => {
-          const handler = item.onSelect?.toString();
-          if (!handler || !source.includes(handler)) return;
-          const m = call.exec(handler);
-          if (!m) return;
-          if (m[1]) return m[1];
-          const base = valueOf(source, m[2] ?? m[3]);
-          if (typeof base === "string" && base.startsWith("/")) return base + (m[4] ?? "");
+        const automations = singleRef(find("automations"), /([\w$]+\.[\w$]+)\(\)/g, "자동화 주소");
+        const formatLibrary = valueOf(source, format);
+        const libraryLocation = valueOf(source, location);
+        const spaceEnabled = valueOf(source, flag);
+        const sitesPath = valueOf(source, space);
+        native.sidebarPaths = {
+          "builtin:library": (scope) => formatLibrary(libraryLocation(scope), "sidebar"),
+          "builtin:sites": (scope) => (scope.get(spaceEnabled) ? sitesPath : base),
+          "builtin:automations": valueOf(source, automations),
         };
       },
-      { use: usesLinks },
+      { use: usesLinks, provides: ["sidebarPaths"] },
     );
 
-    hook(
-      "侧栏资料导航模块",
-      (s) =>
-        s.includes(".activate()") &&
-        s.includes(',"library")') &&
-        s.includes(',"sites")') &&
-        s.includes("sidebarArea:"),
-      (exports, source) => {
-        const find = (name, match) => findExport(exports, name, matchFunction(match))[1].toString();
-        const library = find(
-          "资料库导航",
-          (s) => s.includes(".activate()") && s.includes(',"sidebar")'),
-        );
-        const [, format, location] = single(
-          [
-            ...library.matchAll(
-              /\(0,([\w$.]+)\)\([\w$]+\?\?\(0,([\w$.]+)\)\([\w$]+\),"sidebar"\)/g,
-            ),
-          ],
-          "资料库浏览器地址",
-        );
-        const sites = find("站点导航", (s) => s.includes(',"sites")') && s.includes("return void"));
-        const [, flag, base, space] = single(
-          [
-            ...sites.matchAll(
-              /!\w+\.get\(([\w$.]+)\)\)return void [\w$]+\("([^"\\]+)",\{state:[\w$]+\}\);let [\w$]+=([\w$.]+),/g,
-            ),
-          ],
-          "站点浏览器地址",
-        );
-        native.libraryHref = (scope) =>
-          valueOf(source, format)(valueOf(source, location)(scope), "sidebar");
-        native.sitesHref = (scope) =>
-          scope.get(valueOf(source, flag)) ? valueOf(source, space) : base;
-      },
-      { use: usesLinks, provides: ["libraryHref", "sitesHref"] },
-    );
-
-    hook(
-      "插件目录导航模块",
-      (s) =>
-        s.includes("pluginDirectoryEntrypoint:") &&
-        s.includes("CodexNavClicked") &&
-        /\{item:[\w$]+\?"/.test(s),
-      (exports) => {
-        const fn = findExport(
-          exports,
-          "插件目录导航",
-          matchFunction((s) => s.includes("pluginDirectoryEntrypoint:")),
-        )[1];
-        const [, flag, yes, no] = single(
-          [...fn.toString().matchAll(/\{item:([\w$]+)\?"([^"]+)":"([^"]+)"\}/g)],
-          "插件入口类型",
-        );
-        const [, first, second] = single(
-          [
-            ...fn
-              .toString()
-              .matchAll(
-                new RegExp(
-                  `\\(${RegExp.escape(flag)}\\?"(/[^"\\\\]+)":"(/[^"\\\\]+)",\\{state:`,
-                  "g",
-                ),
-              ),
-          ],
-          "插件入口地址",
-        );
-        native.pluginHrefs = new Map([
-          [yes, first],
-          [no, second],
-        ]);
-      },
-      { use: usesLinks, provides: ["pluginHrefs"] },
-    );
-
-    const lookupDestinationPath = (item) => {
-      const direct = item.browserHref ?? item.href;
-      if (direct) return direct;
-      const app = item.icon?.props?.entry ?? item.endContent?.props?.entry;
-      if (app?.path && item.id === `mcp:${app.id}`) return app.path;
-      const href = native.destinationHref?.(item);
-      if (href) return href;
-      if (item.peekProductMode === "codex") return "/codex";
-      if (item.id === "builtin:library" && shared.appScope)
-        return native.libraryHref?.(shared.appScope);
-      if (item.id === "builtin:sites" && shared.appScope)
-        return native.sitesHref?.(shared.appScope);
-      if (item.id === "builtin:skills") return native.pluginHrefs?.get(item.analyticsDestination);
-      return Object.values(native.sidebarRoutes ?? {}).find(
-        (route) => route.destinationId === item.id,
-      )?.path;
+    const navigationTargets = (s) =>
+      s.includes("availableDestinations:") && s.includes("browserHref:");
+    let sidebarContext;
+    const withHref = (item) => {
+      if (item.disabled || item.browserHref != null) return item;
+      try {
+        const app = item.icon?.props?.entry;
+        const path = native.sidebarPaths?.[item.id];
+        const browserHref =
+          app && item.id === `mcp:${app.id}`
+            ? app.path
+            : path
+              ? path(shared.appScope)
+              : native.destinationHref?.(item);
+        if (browserHref) return { ...item, browserHref };
+      } catch (error) {
+        reportOperationFailure(`사이드바 주소 읽기 ${item.id}`, error);
+      }
+      return item;
     };
+    wrapComponent(
+      "사이드바 진입점 모듈",
+      navigationTargets,
+      [
+        navigationTargets,
+        (fn) => (props) => {
+          const enabled = newTab.use();
+          const provider = fn(props);
+          const { value } = provider.props;
+          sidebarContext = provider.type;
+          return native.useMemo(
+            () =>
+              enabled
+                ? native.cloneElement(provider, {
+                    value: {
+                      ...value,
+                      availableDestinations: value.availableDestinations.map(withHref),
+                    },
+                  })
+                : provider,
+            [provider, enabled],
+          );
+        },
+      ],
+      {
+        use: usesLinks,
+        onExports(_, source) {
+          const aliases = new Set(
+            Array.from(source.matchAll(/(?<![\w$.])([\w$]+)\("\/[^"\\]*"[,)]/g), (m) =>
+              RegExp.escape(m[1]),
+            ),
+          );
+          if (!aliases.size) throw new Error("사이드바 탐색 인터페이스를 찾을 수 없음");
+          const call = new RegExp(
+            `(?<![\\w$.])(?:${[...aliases].join("|")})` +
+              '\\((?:"(/[^"\\\\]*)"|([\\w$]+(?:\\.[\\w$]+)+)|`\\$\\{([\\w$.]+)\\}([^`$]*)`)(?=[,)])',
+          );
+          native.destinationHref = (item) => {
+            const handler = item.onSelect?.toString();
+            if (!handler || !source.includes(handler)) return;
+            const m = call.exec(handler);
+            if (!m) return;
+            if (m[1]) return m[1];
+            const base = valueOf(source, m[2] ?? m[3]);
+            if (typeof base === "string" && base.startsWith("/")) return base + (m[4] ?? "");
+          };
+        },
+      },
+    );
 
     const useSidebarHref = (props) => {
       const direct = props.browserHref ?? props.href;
@@ -3090,19 +3131,14 @@
       if (projectId) return native.projectHref?.(projectId);
       const destination = props.destinationId ?? props["data-sidebar-destination"];
       if (!destination) return;
+      if (destination === "builtin:orbit") return native.dotHref?.("home");
       const orbitPrefix = "builtin:orbit:";
       if (destination.startsWith(orbitPrefix))
         return native.dotHref?.(destination.slice(orbitPrefix.length));
-      const context = native.sidebarContext;
       const item =
-        context &&
-        native.use(context)?.availableDestinations.find((entry) => entry.id === destination);
-      if (!item || item.disabled) return;
-      try {
-        return lookupDestinationPath(item);
-      } catch (error) {
-        reportOperationFailure(`读取侧栏地址 ${destination}`, error);
-      }
+        sidebarContext &&
+        native.use(sidebarContext)?.availableDestinations.find((entry) => entry.id === destination);
+      if (item && !item.disabled) return item.browserHref;
     };
 
     const isModifiedClick = (e) =>
@@ -3117,91 +3153,95 @@
       }
     };
 
-    const navItem = (s) =>
-      s.includes("excludeFromNavigation:") &&
-      s.includes('"data-sidebar-destination":') &&
-      s.includes("animatedIcon:");
-    wrap(
-      "사이드바 탐색 컴포넌트 모듈",
-      navItem,
-      navItem,
-      (fn) => (props) => {
-        const to =
-          newTab.use() &&
-          props.to == null &&
-          !props.disabled &&
-          props.interactive !== false &&
-          String(props["aria-disabled"]) !== "true" &&
-          useSidebarHref(props);
-        return el(
-          fn,
-          to
-            ? { ...props, to, onClick: props.onClick ? sidebarClick(props.onClick) : undefined }
-            : props,
-        );
-      },
+    wrapComponent(
+      "사이드바 탐색 항목",
+      (s) => s.includes('"data-sidebar-destination":'),
+      [
+        [
+          (s) =>
+            s.includes("destinationId:") &&
+            s.includes('"data-sidebar-destination":') &&
+            /\.to\b/.test(s),
+          (fn) => (props) => {
+            const to =
+              newTab.use() &&
+              props.to == null &&
+              !props.disabled &&
+              props.interactive !== false &&
+              String(props["aria-disabled"]) !== "true" &&
+              useSidebarHref(props);
+            return el(
+              fn,
+              to
+                ? { ...props, to, onClick: props.onClick ? sidebarClick(props.onClick) : undefined }
+                : props,
+            );
+          },
+        ],
+        [
+          (s) => s.includes("hasNavigationLink:") && s.includes("onPress:"),
+          (fn) => (props) => {
+            const href =
+              newTab.use() &&
+              !props.hasNavigationLink &&
+              !props.isDisabled &&
+              useSidebarHref(props);
+            if (!href) return el(fn, props);
+            const [content, ...actions] = Array.isArray(props.children)
+              ? props.children
+              : [props.children];
+            return el(
+              fn,
+              { ...props, hasNavigationLink: true },
+              el(
+                "a",
+                {
+                  href,
+                  draggable: false,
+                  "data-interactive-row-link": true,
+                  "aria-label": props["aria-label"],
+                  "aria-labelledby": props["aria-labelledby"],
+                  "aria-current": props.isActive ? "page" : undefined,
+                  className:
+                    "flex min-w-0 flex-1 before:pointer-events-auto before:absolute before:inset-0 before:-z-10 before:rounded-[inherit] focus-visible:before:outline focus-visible:before:outline-2 focus-visible:before:outline-offset-[-2px] focus-visible:before:outline-ring",
+                },
+                content,
+              ),
+              ...actions,
+            );
+          },
+        ],
+      ],
       { use: usesLinks },
     );
 
-    wrap(
-      "사이드바 행 컴포넌트 모듈",
-      (s) => s.includes("hasNavigationLink:") && s.includes("data-sidebar-cycle-item"),
-      (s) => s.includes("hasNavigationLink:"),
-      (fn) => (props) => {
-        const href =
-          newTab.use() && !props.hasNavigationLink && !props.isDisabled && useSidebarHref(props);
-        if (!href) return el(fn, props);
-        const [content, ...actions] = Array.isArray(props.children)
-          ? props.children
-          : [props.children];
-        return el(
-          fn,
-          { ...props, hasNavigationLink: true },
-          el(
-            "a",
-            {
-              href,
-              draggable: false,
-              "data-interactive-row-link": true,
-              "aria-label": props["aria-label"],
-              "aria-labelledby": props["aria-labelledby"],
-              "aria-current": props.isActive ? "page" : undefined,
-              className:
-                "flex min-w-0 flex-1 before:pointer-events-auto before:absolute before:inset-0 before:-z-10 before:rounded-[inherit] focus-visible:before:outline focus-visible:before:outline-2 focus-visible:before:outline-offset-[-2px] focus-visible:before:outline-ring",
-            },
-            content,
-          ),
-          ...actions,
-        );
-      },
-      { use: usesLinks },
-    );
-
-    wrap(
-      "사이드바 버튼 링크 모듈",
-      (s) => /let ([\w$]+)=[\w$]+=>\{let\{type:/.test(s) && s.includes('"data-uniform"'),
-      (s) => s.includes('"data-uniform"') && s.includes("type:"),
-      (fn) => (props) => {
-        const enabled = newTab.use();
-        const button = fn(props);
-        const href =
-          enabled &&
-          button.type === "button" &&
-          !button.props.disabled &&
-          String(button.props["aria-disabled"]) !== "true" &&
-          useSidebarHref(button.props);
-        if (!href) return button;
-        const attrs = { ...button.props, href };
-        delete attrs.type;
-        delete attrs.disabled;
-        if (attrs.onClick) attrs.onClick = sidebarClick(attrs.onClick);
-        return el("a", attrs);
-      },
+    wrapComponent(
+      "새 채팅 버튼",
+      (s) => s.includes("onStartChat:") && s.includes('"sidebar-new-chat"'),
+      [
+        (s) => s.includes('"data-uniform"') && s.includes("type:"),
+        (fn) => (props) => {
+          const enabled = newTab.use();
+          const button = fn(props);
+          const href =
+            enabled &&
+            button.type === "button" &&
+            !button.props.disabled &&
+            String(button.props["aria-disabled"]) !== "true" &&
+            useSidebarHref(props);
+          if (!href) return button;
+          const attrs = { ...button.props, href };
+          delete attrs.type;
+          delete attrs.disabled;
+          if (attrs.onClick) attrs.onClick = sidebarClick(attrs.onClick);
+          return el("a", attrs);
+        },
+      ],
       { use: usesLinks },
     );
 
     hook(
-      "下拉菜单组件模块",
+      "드롭다운 메뉴 컴포넌트 모듈",
       (s) =>
         s.includes("--radix-dropdown-menu-content-available-width") &&
         s.includes("FlyoutSubmenuItem:"),
@@ -3209,7 +3249,7 @@
         let wrappedItem;
         const originalItem = wrapExport(
           exportsObject,
-          "下拉菜单项组件",
+          "드롭다운 메뉴 항목 컴포넌트",
           (s) => s.includes("focusableWhenDisabled:") && s.includes("keyboardShortcut:"),
           (fn) => {
             wrappedItem = (props) => {
@@ -3252,16 +3292,6 @@
         }
       },
       { use: usesLinks },
-    );
-
-    bind(
-      "sidebarRoutes",
-      "사이드바 라우팅 모듈",
-      (s) =>
-        s.includes('destinationId:"builtin:home"') &&
-        s.includes('destinationId:"builtin:automations"'),
-      (v) => v?.home?.destinationId === "builtin:home",
-      { raw: true, use: usesLinks },
     );
 
     bind(
@@ -3358,7 +3388,7 @@
           )[1],
         );
       } catch (error) {
-        planEnumEntry.error = `读取会员类型失败：${error}`;
+        planEnumEntry.error = `플랜 유형 읽기 실패: ${error}`;
       }
     };
 
@@ -3432,12 +3462,12 @@
     });
 
     hook(
-      "请求客户端模块",
+      "요청 클라이언트 모듈",
       (s) => s.includes("CodexRequest:") && s.includes("async safeGet("),
       (exportsObject) => {
         const [, Client] = findExport(
           exportsObject,
-          "请求客户端类",
+          "요청 클라이언트 클래스",
           (v) => typeof v === "function" && typeof v.prototype?.safeGet === "function",
         );
         const rawSafeGet = Client.prototype.safeGet;
@@ -3890,7 +3920,7 @@
   pageWindow.fetch = async function (resource, options) {
     const response = await originalFetch(resource, options);
     observeResponse(resource, options, response).catch((error) =>
-      reportOperationFailure("读取响应信息", error),
+      reportOperationFailure("응답 정보 읽기", error),
     );
     return response;
   };
@@ -3946,7 +3976,7 @@
           ? `페이지를 새로고침하면 모듈 주입이 활성화됩니다:\n${items}`
           : "페이지를 새로고침하면 모듈 주입이 비활성화됩니다."
         : refreshList.length
-          ? `刷新页面后启用：\n${refreshList.map((item) => `• ${item}`).join("\n")}`
+          ? `새로고침 후 활성화:\n${refreshList.map((item) => `• ${item}`).join("\n")}`
           : null;
 
     let [label, color] = ["미완료", "#bbbbbb"];
@@ -3955,15 +3985,15 @@
     else if (!enabled) [label, color] = ["주입 비활성", "#bbbbbb"];
     else if (loading) [label, color] = ["불러오는 중", "#bbbbbb"];
     else if (moduleState?.delivered && !pending.length)
-      [label, color] = [unseen.length ? "已就绪" : "주입 성공", "#98fb98"];
+      [label, color] = [unseen.length ? "준비 완료" : "주입 성공", "#98fb98"];
 
     const notes = [...errors];
     if (refreshNote) notes.push(refreshNote);
     if (label === "주입 비활성") notes.push("모듈 주입이 비활성화되어 있습니다.");
     if (injectionStarted) {
-      if (loading) notes.push("正在加载页面模块。");
+      if (loading) notes.push("페이지 모듈을 불러오는 중입니다.");
       if (pending.length) notes.push(`연결 대기:\n${pending.map((p) => `• ${p}`).join("\n")}`);
-      if (unseen.length) notes.push(`待组件匹配：\n${unseen.map((p) => `• ${p}`).join("\n")}`);
+      if (unseen.length) notes.push(`컴포넌트 일치 대기:\n${unseen.map((p) => `• ${p}`).join("\n")}`);
       if (label === "주입 성공") notes.push(`현재 페이지에 주입됨:\n${items}`);
     }
     statusEl.innerText = label;
