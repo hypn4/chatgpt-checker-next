@@ -4,7 +4,7 @@
 // @homepage     https://github.com/hypn4/chatgpt-checker-next
 // @author       zetaloop, hypn4 (한국어 현지화)
 // @icon         data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+PHBhdGggZmlsbD0iIzJjM2U1MCIgZD0iTTMyIDJDMTUuNDMyIDIgMiAxNS40MzIgMiAzMnMxMy40MzIgMzAgMzAgMzAgMzAtMTMuNDMyIDMwLTMwUzQ4LjU2OCAyIDMyIDJ6bTAgNTRjLTEzLjIzMyAwLTI0LTEwLjc2Ny0yNC0yNFMxOC43NjcgOCAzMiA4czI0IDEwLjc2NyAyNCAyNFM0NS4yMzMgNTYgMzIgNTZ6Ii8+PHBhdGggZmlsbD0iIzNkYzJmZiIgZD0iTTMyIDEyYy0xMS4wNDYgMC0yMCA4Ljk1NC0yMCAyMHM4Ljk1NCAyMCAyMCAyMCAyMC04Ljk1NCAyMC0yMFM0My4wNDYgMTIgMzIgMTJ6bTAgMzZjLTguODM3IDAtMTYtNy4xNjMtMTYtMTZzNy4xNjMtMTYgMTYtMTYgMTYgNy4xNjMgMTYgMTZTNDAuODM3IDQ4IDMyIDQ4eiIvPjxwYXRoIGZpbGw9IiMwMGZmN2YiIGQ9Ik0zMiAyMGMtNi42MjcgMC0xMiA1LjM3My0xMiAxMnM1LjM3MyAxMiAxMiAxMiAxMi01LjM3MyAxMi0xMlMzOC42MjcgMjAgMzIgMjB6bTAgMjBjLTQuNDE4IDAtOC0zLjU4Mi04LThzMy41ODItOCA4LTggOCAzLjU4MiA4IDgtMy41ODIgOC04IDh6Ii8+PGNpcmNsZSBmaWxsPSIjZmZmIiBjeD0iMzIiIGN5PSIzMiIgcj0iNCIvPjwvc3ZnPg==
-// @version      6.1.0.2
+// @version      6.1.1.1
 // @description  ChatGPT와 Codex의 계정, 사용량 및 서비스 정보를 확인합니다.
 // @match        *://chatgpt.com/*
 // @grant        GM_addElement
@@ -136,7 +136,12 @@
       signal,
       get: signal.get,
       set,
-      use: () => native.useSyncExternalStore(signal.subscribe, signal.get, signal.get),
+      use: () =>
+        native.useSyncExternalStore(
+          signal.subscribe,
+          signal.get,
+          spec.getServerSnapshot ?? signal.get,
+        ),
     };
   }
 
@@ -458,7 +463,13 @@
     "국제화 상태 모듈",
     (s) => s.includes('locale:"en",messages:{}') && !s.includes(".formatMessage"),
     (exportsObject) =>
-      registerNative({ intl: findExport(exportsObject, "국제화 상태 인터페이스", (v) => v != null)[1] }),
+      registerNative({
+        intl: findExport(
+          exportsObject,
+          "국제화 상태 인터페이스",
+          (v) => v?.scope?.__scopeBrand === "AppScope",
+        )[1],
+      }),
     { provides: ["intl"] },
   );
 
@@ -1436,21 +1447,20 @@
       );
     });
 
-    wrap(
-      "대화 쿼리 모듈",
-      (s) =>
-        s.includes('queryKey:["chatgpt-conversation",') &&
-        s.includes('queryKey:["chatgpt-shared-conversation",'),
-      (s) => s.includes('queryKey:["chatgpt-conversation",'),
-      (fn) =>
-        function (...args) {
-          const query = fn.apply(this, args);
-          return {
-            ...query,
-            queryFn: async (...qArgs) => applyOrigin(await query.queryFn(...qArgs)),
-          };
-        },
-    );
+    registerEntry({
+      label: "대화 쿼리 모듈",
+      predicate: (s) =>
+        s.includes("chatGptConversationQueryById$:") && s.includes('"chatgpt-conversation"'),
+      imports(source) {
+        // 页面和响应式查询共用历史加载函数，后者直接调用模块内的查询工厂。
+        const load = singleRef(
+          directCalls(source),
+          /([\w$]+\.[\w$]+)\([^(){};]*\{[^{}]*\binitialResponse:/g,
+          "대화 기록 로드",
+        );
+        return [[load, (fn) => ({ value: (...args) => fn(...args).then(applyOrigin) })]];
+      },
+    });
 
     bind(
       "setHome",
@@ -2131,8 +2141,8 @@
     });
 
     const copyFactory = (s) =>
-      s.includes('getAttribute("data-chatgpt-copy-reference")') && s.includes("mdastExtensions:");
-    bind("messageText", "메시지 복사 모듈", copyFactory, (s) => s.includes('.content,"reply",'), {
+      s.includes("data-chatgpt-copy-reference") && s.includes("mdastExtensions:");
+    bind("messageText", "메시지 복사 모듈", copyFactory, (s) => s.includes('"reply"'), {
       page: "chat",
       use: (items) => items.early || usesFormattedCopy(items),
     });
@@ -2996,6 +3006,7 @@
       label: "가운데 클릭으로 링크 열기",
       key: "checker-next-chatgpt-new-tab",
       defaultValue: true,
+      getServerSnapshot: () => false,
       tooltip: "사이드바와 메뉴에서 가운데 클릭 또는 Ctrl+클릭으로 새 탭을 엽니다.",
       itemKey: "links",
       activeLabel: "가운데 클릭으로 링크 열기",
