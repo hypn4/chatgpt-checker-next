@@ -4,7 +4,7 @@
 // @homepage     https://github.com/zetaloop/chatgpt-checker-next
 // @author       zetaloop
 // @icon         data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+PHBhdGggZmlsbD0iIzJjM2U1MCIgZD0iTTMyIDJDMTUuNDMyIDIgMiAxNS40MzIgMiAzMnMxMy40MzIgMzAgMzAgMzAgMzAtMTMuNDMyIDMwLTMwUzQ4LjU2OCAyIDMyIDJ6bTAgNTRjLTEzLjIzMyAwLTI0LTEwLjc2Ny0yNC0yNFMxOC43NjcgOCAzMiA4czI0IDEwLjc2NyAyNCAyNFM0NS4yMzMgNTYgMzIgNTZ6Ii8+PHBhdGggZmlsbD0iIzNkYzJmZiIgZD0iTTMyIDEyYy0xMS4wNDYgMC0yMCA4Ljk1NC0yMCAyMHM4Ljk1NCAyMCAyMCAyMCAyMC04Ljk1NCAyMC0yMFM0My4wNDYgMTIgMzIgMTJ6bTAgMzZjLTguODM3IDAtMTYtNy4xNjMtMTYtMTZzNy4xNjMtMTYgMTYtMTYgMTYgNy4xNjMgMTYgMTZTNDAuODM3IDQ4IDMyIDQ4eiIvPjxwYXRoIGZpbGw9IiMwMGZmN2YiIGQ9Ik0zMiAyMGMtNi42MjcgMC0xMiA1LjM3My0xMiAxMnM1LjM3MyAxMiAxMiAxMiAxMi01LjM3MyAxMi0xMlMzOC42MjcgMjAgMzIgMjB6bTAgMjBjLTQuNDE4IDAtOC0zLjU4Mi04LThzMy41ODItOCA4LTggOCAzLjU4MiA4IDgtMy41ODIgOC04IDh6Ii8+PGNpcmNsZSBmaWxsPSIjZmZmIiBjeD0iMzIiIGN5PSIzMiIgcj0iNCIvPjwvc3ZnPg==
-// @version      6.1.1
+// @version      6.2.0
 // @description  查看 ChatGPT 和 Codex 的账号、用量与服务信息。
 // @match        *://chatgpt.com/*
 // @grant        GM_addElement
@@ -207,7 +207,7 @@
   const singleRef = (source, pattern, label) =>
     single([...new Set(Array.from(source.matchAll(pattern), (m) => m[1]))], label);
 
-  const directCalls = (source) => source.replace(/\(0,([\w$]+\.[\w$]+)\)(?=\()/g, "$1");
+  const directCalls = (source) => source.replace(/\(0,([\w$.]+)\)(?=\()/g, "$1");
 
   const readExports = (exportsObject) => {
     const pairs = [];
@@ -268,12 +268,15 @@
     ];
 
   const imported = (source, reference, label) => {
-    const [ns, key] = reference.split(".");
+    const [ns, ...path] = reference.split(".");
     const pattern = new RegExp(
-      `(?<![\\w$.])${RegExp.escape(ns)}=(?:\\((?:[\\w$]+\\("[^"]+"\\),)+)?[\\w$]+\\("([^"]+)"\\)`,
+      `(?<![\\w$.])${RegExp.escape(ns)}=` +
+        /(?:\((?:[\w$]+(?:\.zO)?\("[^"]+"(?:,\d+)?\),)+)?[\w$]+(\.zO)?\("([^"]+)"/.source,
       "g",
     );
-    return [singleRef(source, pattern, label), key];
+    const [, deferred, id] = single([...source.matchAll(pattern)], label);
+    if (deferred) path.shift();
+    return [id, ...path];
   };
 
   const bindModuleRef = (name, [moduleId, exportKey]) => {
@@ -548,24 +551,24 @@
     { page: "chat", use: (items) => !items.details && items.copy, provides: ["turns"] },
   );
 
-  for (const [name, field, use] of [
-    ["currentNode", "current_node", (items) => items.details && items.copy],
-    ["mapping", "mapping", (items) => items.raw || items.details || items.info],
-  ]) {
-    read(
-      `会话状态 ${field}`,
-      turnState,
-      (_, source) => {
-        const value = singleRef(source, new RegExp(`${field}:([\\w$]+)`, "g"), field);
-        const selector = new RegExp(
-          `(?<![\\w$.])${RegExp.escape(value)}=[\\w$]+\\(([\\w$]+\\.[\\w$]+),`,
-          "g",
-        );
-        bindModuleRef(name, imported(source, singleRef(source, selector, field), field));
-      },
-      { page: "chat", use, provides: [name] },
-    );
-  }
+  read(
+    "会话消息状态",
+    (s) => s.includes("current_node:") && s.includes("messages:") && s.includes(".messages()"),
+    (exports, source) => {
+      const state = singleRef(source, /\(([\w$]+),[\w$]+\)\??\.messages\(\)/g, "会话消息状态");
+      native.messages = findExportBySymbol(
+        exports,
+        parseExports(source),
+        state,
+        "会话消息状态导出",
+      );
+    },
+    {
+      page: "chat",
+      use: (items) => items.raw || items.details || items.info,
+      provides: ["messages"],
+    },
+  );
 
   read(
     "会话响应状态",
@@ -573,7 +576,7 @@
     (_, source) => {
       const status = singleRef(
         directCalls(source),
-        /isStreaming:[\w$.]+\([\w$]+\(([\w$]+\.[\w$]+),/g,
+        /isStreaming:[\w$.]+\([\w$]+\(([\w$.]+),/g,
         "响应状态",
       );
       bindModuleRef("status", imported(source, status, "响应状态导入"));
@@ -769,6 +772,7 @@
               imports.set(id, list);
               list.push({ key, descriptor, entry });
             }
+            if (!entry.onExports) entry.applied = true;
           } catch (error) {
             failed(entry, error);
           }
@@ -785,45 +789,55 @@
           });
           return promise;
         };
+        const localExports = (id, ns) => {
+          if (views.has(id)) return views.get(id);
+          const rules = record.componentHooks && isElementFactoryHost(ns);
+          const component = loader && ns?.[loader.lazy];
+          if (!rules && !component && !imports.has(id)) return ns;
+          const view = Object.create(ns);
+          if (component) defineValue(view, loader.lazy, observeLoader(loader, component));
+          if (rules) {
+            for (const key of ["jsx", "jsxs", "createElement"]) {
+              const raw = ns[key];
+              if (typeof raw === "function")
+                defineValue(view, key, (type, ...rest) =>
+                  raw(resolveRecordComponent(record, type), ...rest),
+                );
+            }
+          }
+          for (const { key, descriptor, entry } of imports.get(id) ?? []) {
+            try {
+              const keys =
+                typeof key === "function"
+                  ? findExport(ns, entry.label, matchFunction(key))[0]
+                  : [key];
+              for (const name of keys) {
+                if (!Object.hasOwn(ns, name)) throw new Error(`原生导出未找到：${name}`);
+                Object.defineProperty(view, name, descriptor(ns[name]));
+              }
+              entry.pendingImports--;
+              schedule();
+            } catch (error) {
+              failed(entry, error);
+            }
+          }
+          views.set(id, view);
+          return view;
+        };
+        const defer = (id, ...args) => {
+          const deferred = require.zO(id, ...args);
+          if (!imports.has(id) && !loader) return deferred;
+          // Rspack 首次读取 .a 时才执行工厂，原生对象自行缓存导出。
+          return defineGetter(Object.create(deferred), "a", () => localExports(id, deferred.a));
+        };
         return new Proxy(configurableRequire, {
-          get: (target, key, receiver) =>
-            loader && key === "e" ? loadChunk : Reflect.get(target, key, receiver),
+          get(target, key, receiver) {
+            if (key === "zO") return defer;
+            if (loader && key === "e") return loadChunk;
+            return Reflect.get(target, key, receiver);
+          },
           apply(target, receiver, args) {
-            const ns = Reflect.apply(target, receiver, args);
-            const id = args[0];
-            if (views.has(id)) return views.get(id);
-            const rules = record.componentHooks && isElementFactoryHost(ns);
-            const component = loader && ns?.[loader.lazy];
-            if (!rules && !component && !imports.has(id)) return ns;
-            const view = Object.create(ns);
-            if (component) defineValue(view, loader.lazy, observeLoader(loader, component));
-            if (rules) {
-              for (const key of ["jsx", "jsxs", "createElement"]) {
-                const raw = ns[key];
-                if (typeof raw === "function")
-                  defineValue(view, key, (type, ...rest) =>
-                    raw(resolveRecordComponent(record, type), ...rest),
-                  );
-              }
-            }
-            for (const { key, descriptor, entry } of imports.get(id) ?? []) {
-              try {
-                const keys =
-                  typeof key === "function"
-                    ? findExport(ns, entry.label, matchFunction(key))[0]
-                    : [key];
-                for (const name of keys) {
-                  if (!Object.hasOwn(ns, name)) throw new Error(`原生导出未找到：${name}`);
-                  Object.defineProperty(view, name, descriptor(ns[name]));
-                }
-                if (!--entry.pendingImports && !entry.onExports) entry.applied = true;
-                schedule();
-              } catch (error) {
-                failed(entry, error);
-              }
-            }
-            views.set(id, view);
-            return view;
+            return localExports(args[0], Reflect.apply(target, receiver, args));
           },
         });
       };
@@ -1350,7 +1364,7 @@
           /([\w$]+)=[\w$.]+\("modelSettings"[,)]/g,
           "任务模型设置",
         );
-        const host = singleRef(source, /hostId:[\w$]+\(([\w$]+\.[\w$]+),/g, "任务宿主状态");
+        const host = singleRef(source, /hostId:[\w$]+\(([\w$.]+),/g, "任务宿主状态");
         const hostRef = imported(source, host, "任务宿主导入");
         native.threadSettings = findExportBySymbol(
           exportsObject,
@@ -1455,7 +1469,7 @@
         // 页面和响应式查询共用历史加载函数，后者直接调用模块内的查询工厂。
         const load = singleRef(
           directCalls(source),
-          /([\w$]+\.[\w$]+)\([^(){};]*\{[^{}]*\binitialResponse:/g,
+          /([\w$.]+)\([^(){};]*\{[^{}]*\binitialResponse:/g,
           "会话历史加载",
         );
         return [[load, (fn) => ({ value: (...args) => fn(...args).then(applyOrigin) })]];
@@ -1766,7 +1780,7 @@
         return rendered ? formatMessageMarkdown({ ...rendered, content: rendered.markdown }) : "";
       }
       if (copyRaw.get() && (item.type === "user-message" || item.type === "assistant-message")) {
-        const mapping = shared.appScope?.get(native.mapping, conversationId);
+        const mapping = shared.appScope?.get(native.messages, conversationId)?.mapping;
         return (item.sourceMessageIds ?? [item.messageId])
           .map((id) => {
             const message = mapping?.[id]?.message;
@@ -1815,12 +1829,9 @@
       if (!conv) throw new Error("当前会话尚未载入");
       if (!scope && (includeDetails || !conv.turns)) throw new Error("当前会话状态尚未载入");
       if (!includeDetails) return conv.turns ?? scope.get(native.turns, conv.id);
-      const mapping = scope.get(native.mapping, conv.id);
-      const currentNode = scope.get(native.currentNode, conv.id);
+      const branch = scope.get(native.messages, conv.id);
       const turns = [];
-      for (const msg of mapping
-        ? native.branchMessages({ mapping, current_node: currentNode })
-        : []) {
+      for (const msg of branch?.messages() ?? []) {
         const { role } = msg.author;
         if (!["user", "assistant", "tool"].includes(role)) continue;
         if (role === "user" || !turns.length) turns.push({ turn: { items: [] } });
@@ -1838,7 +1849,7 @@
       try {
         if (!assistantItem || !copyDetails.get())
           return getMessageText(item ?? assistantItem, conversationId);
-        const mapping = shared.appScope.get(native.mapping, conversationId);
+        const mapping = shared.appScope.get(native.messages, conversationId)?.mapping;
         const id =
           favoriteSourceMessageIds?.findLast((itemId) => mapping?.[itemId]) ??
           assistantItem.latestMessageId ??
@@ -1868,6 +1879,7 @@
       );
 
     function CopyButton({ onCopy, message = false, disabled, renderButton, variant = "compact" }) {
+      if (!native.copyButton) return null;
       const label = message ? "复制消息" : "复制全文";
       return guard(
         el(native.copyButton, {
@@ -1891,7 +1903,7 @@
 
     function CopyHeader(props) {
       const Actions = native.shell?.HeaderToolbar?.Actions;
-      return copyButton.use() && native.shell?.HeaderAction && Actions
+      return copyButton.use() && native.shell?.HeaderAction && Actions && native.toolbarButton
         ? guard(
             el(
               native.shell.HeaderAction,
@@ -1963,18 +1975,6 @@
       { page: "chat", use: usesCopy },
     );
 
-    const toolbarButton = [
-      "toolbarButton",
-      /\(([\w$]+\.[\w$]+),\{(?=[^{}]*?\bsize:"toolbar")[^{}]*?\bcolor:"toolbar"/g,
-    ];
-    const bindButtons =
-      (...buttons) =>
-      (_, source) => {
-        for (const [name, match] of buttons) {
-          const ref = singleRef(source, match, name);
-          bindModuleRef(name, imported(source, ref, name));
-        }
-      };
     const isConversationPageView = (s) =>
       /\{[^{}]*\bisInlinePreview:[^{}]*\}=[\w$]+/.test(s) && s.includes("serverConversationId:");
     wrapComponent(
@@ -1989,7 +1989,7 @@
               : null,
           ),
       ],
-      { page: "chat", use: usesCopy, onExports: bindButtons(toolbarButton) },
+      { page: "chat", use: usesCopy },
     );
 
     bind(
@@ -2001,7 +2001,20 @@
     );
     const isCopyButton = (s) =>
       s.includes('"CopyButton.copyTooltip"') && s.includes("renderButton:");
-    bind("copyButton", "原生复制按钮", isCopyButton, isCopyButton, { use: usesCopy });
+    read(
+      "原生复制按钮",
+      isCopyButton,
+      (exports, source) => {
+        native.copyButton = findExport(exports, "原生复制按钮", matchFunction(isCopyButton))[1];
+        const button = singleRef(
+          native.copyButton.toString(),
+          /\(([\w$.]+),\{\.\.\.[\w$]+\[[\w$]+\]/g,
+          "复制按钮样式",
+        );
+        bindModuleRef("toolbarButton", imported(source, button, "复制按钮导入"));
+      },
+      { use: usesCopy, provides: ["copyButton", "toolbarButton"] },
+    );
     const clipboard = (s) => s.includes('"copy-to-clipboard-error"') && s.includes("ClipboardItem");
     const writesClipboard = (s) =>
       s.includes("clipboard.write(") && s.includes("clipboard.writeText(");
@@ -2095,7 +2108,7 @@
           if (!controller) return result;
           const copy = (renderButton) => guard(el(DotCopy, { controller, renderButton }));
           const island = fillDotSlot(result, (node) =>
-            "shareAction" in node.props && "leadingActions" in node.props
+            "shareAction" in node.props && "leadingActions" in node.props && native.dotControl
               ? native.cloneElement(node, {
                   leadingActions: el(
                     native.Fragment,
@@ -2106,7 +2119,7 @@
                 })
               : node,
           );
-          if (island !== result) return island;
+          if (island !== result || !native.toolbarButton) return island;
           return fillDotSlot(result, (node) => {
             if (node.props.actionId !== "orbit-messaging-actions") return node;
             const group = node.props.children;
@@ -2122,10 +2135,14 @@
         page: "dot",
         after: dotRoom,
         use: usesCopy,
-        onExports: bindButtons(toolbarButton, [
-          "dotControl",
-          /\(([\w$]+\.[\w$]+),\{[^{}]*?"data-thread-summary-panel-toggle":/g,
-        ]),
+        onExports(_, source) {
+          const ref = singleRef(
+            source,
+            /\(([\w$.]+),\{[^{}]*?"data-thread-summary-panel-toggle":/g,
+            "Dot 顶栏按钮",
+          );
+          bindModuleRef("dotControl", imported(source, ref, "Dot 顶栏按钮"));
+        },
       },
     );
     const renderDotControl = (props) => el(native.dotControl, { uniform: true, ...props });
@@ -2155,19 +2172,13 @@
           const [moduleId, key] = imported(source, singleRef(calls, pattern, label), label);
           return runtimeRequire(moduleId)[key];
         };
-        const parse = get(
-          /([\w$]+\.[\w$]+)\([\w$]+\.content,\{[^{}]*mdastExtensions:/g,
-          "Markdown 解析",
-        );
-        const syntax = get(/\bextensions:\[([\w$]+\.[\w$]+)\(\)/g, "指令语法");
-        const mdast = get(/\bmdastExtensions:\[([\w$]+\.[\w$]+)\(\)/g, "指令节点");
+        const parse = get(/([\w$.]+)\([\w$]+\.content,\{[^{}]*mdastExtensions:/g, "Markdown 解析");
+        const syntax = get(/\bextensions:\[([\w$.]+)\(\)/g, "指令语法");
+        const mdast = get(/\bmdastExtensions:\[([\w$.]+)\(\)/g, "指令节点");
         Object.assign(native, {
-          referenceTokens: get(
-            /([\w$]+\.[\w$]+)\([\w$]+,[\w$]+\.content,[\w$]+,[\w$]+\)/g,
-            "引用节点",
-          ),
+          referenceTokens: get(/([\w$.]+)\([\w$]+,[\w$]+\.content,[\w$]+,[\w$]+\)/g, "引用节点"),
           resolveReference: get(
-            /([\w$]+\.[\w$]+)\([\w$]+\.attributes,[\w$]+\.contentReferences\)/g,
+            /([\w$.]+)\([\w$]+\.attributes,[\w$]+\.contentReferences\)/g,
             "引用解析",
           ),
           parseMarkdown: (content) =>
@@ -2201,13 +2212,11 @@
       },
     );
 
-    bind(
-      "fallbackMarkdown",
-      "富文本消息模块",
-      (s) => s.includes("fallbackMarkdownVersion:"),
-      (s) => s.includes(".model_dil_v2.fallbackMarkdown"),
-      { page: "chat", use: usesFormattedCopy },
-    );
+    const readsFallback = (s) => s.includes(".model_dil_v2.fallbackMarkdown");
+    bind("fallbackMarkdown", "富文本消息模块", readsFallback, readsFallback, {
+      page: "chat",
+      use: usesFormattedCopy,
+    });
 
     const serializesLink = (s) =>
       s.includes('type:"link"') && s.includes('type:"text"') && s.includes("resourceLink:");
@@ -2218,7 +2227,7 @@
         const [, link] = findExport(exports, "Markdown 链接序列化", matchFunction(serializesLink));
         const serializer = singleRef(
           directCalls(link.toString()),
-          /([\w$]+\.[\w$]+)\(\{[^{}]*\btype:"link"/g,
+          /([\w$.]+)\(\{[^{}]*\btype:"link"/g,
           "Markdown 序列化函数",
         );
         bindModuleRef("markdown", imported(source, serializer, "Markdown 序列化模块"));
@@ -2247,21 +2256,12 @@
       (s) => s.includes(".content") && s.includes(".parts") && s.includes(".text"),
       { page: "chat", use: (items) => items.raw || items.details },
     );
-    read(
+    bind(
+      "turnMessages",
       "消息分支遍历",
       messageData,
-      (exports, source) => {
-        const walk = singleRef(
-          source,
-          /function ([\w$]+)\([^)]*\)\{[^{}]*\.current_node\b/g,
-          "会话分支遍历",
-        );
-        bindFunctions(exports, {
-          branchMessages: (s) => new RegExp(`return ${RegExp.escape(walk)}\\([\\w$]+\\)`).test(s),
-          turnMessages: (s) => s.includes('"user"') && s.includes(`return ${walk}(`),
-        });
-      },
-      { page: "chat", use: (items) => items.details, provides: ["branchMessages", "turnMessages"] },
+      (s) => s.includes('"user"') && s.includes(".author.role"),
+      { page: "chat", use: (items) => items.details },
     );
     const readsSearchQueries = (s) => s.includes(".search_model_queries");
     bind("searchQueries", "消息搜索词", readsSearchQueries, readsSearchQueries, {
@@ -2411,36 +2411,16 @@
       },
     });
 
-    const editorThreshold = /Math\.max\([^)]+\)>=([\w$.]+)&&[\w$]+\.emit\("pasted-text",/g;
-    const usesAttachments = (items) => pasteMode !== "text" && items.paste;
-    const settings = registerEntry({
-      label: "粘贴设置接口",
-      predicate: (s) => s.includes(".useStatsigClient") && s.includes(".client"),
-      use: usesAttachments,
-    });
-
     registerEntry({
-      label: "粘贴附件处理模块",
-      predicate: (s) =>
-        s.includes('"paste-file-support"') &&
-        s.includes(".addPastedTextHandler(") &&
-        s.includes(".view.state.doc.content.size"),
-      use: usesAttachments,
+      label: "输入长度订阅",
+      predicate: (s) => s.includes("maxTokens:") && s.includes(".view.state.doc.content.size"),
+      use: (items) => pasteMode === "auto" && items.paste,
       imports(source) {
-        const calls = directCalls(source);
         const observe = singleRef(
-          calls,
-          /([\w$]+\.[\w$]+)\([\w$]+,[\w$]+=>[\w$.]+\([\w$]+,[\w$]+\.view\.state\.doc\.content\.size\),"document"\)/g,
+          directCalls(source),
+          /([\w$.]+)\([\w$]+,[\w$]+=>[\w$.]+\([\w$]+,[\w$]+\.view\.state\.doc\.content\.size\),"document"\)/g,
           "编辑器长度订阅",
         );
-        const threshold = singleRef(source, /\.get\("paste-threshold",([\w$.]+)\)/g, "附件阈值");
-        const restore = singleRef(
-          calls,
-          /pastedText:\{[^;]*?text:([\w$.]+)\(([\w$]+)\.length\)\?\2:void 0/g,
-          "粘贴回填",
-        );
-        let minimum;
-        const clients = new WeakMap();
         return [
           [
             observe,
@@ -2456,6 +2436,31 @@
               },
             }),
           ],
+        ];
+      },
+    });
+
+    const usesAttachments = (items) => pasteMode !== "text" && items.paste;
+    const settings = registerEntry({
+      label: "粘贴设置接口",
+      predicate: (s) => s.includes(".useStatsigClient") && s.includes(".client"),
+      use: usesAttachments,
+    });
+
+    registerEntry({
+      label: "粘贴附件处理模块",
+      predicate: (s) => s.includes('"paste-file-support"') && s.includes(".addPastedTextHandler("),
+      use: usesAttachments,
+      imports(source) {
+        const threshold = singleRef(source, /\.get\("paste-threshold",([\w$.]+)\)/g, "附件阈值");
+        const restore = singleRef(
+          directCalls(source),
+          /pastedText:\{[^;]*?text:([\w$.]+)\(([\w$]+)\.length\)\?\2:void 0/g,
+          "粘贴回填",
+        );
+        let minimum;
+        const clients = new WeakMap();
+        return [
           [
             threshold,
             (value) => {
@@ -2564,7 +2569,11 @@
       {
         use: (items) => items.paste,
         imports(source) {
-          const [, ref] = single([...source.matchAll(editorThreshold)], "粘贴事件阈值");
+          const ref = singleRef(
+            source,
+            />=([\w$.]+)\)*&&[\w$]+\.emit\("pasted-text",/g,
+            "粘贴事件阈值",
+          );
           return [[ref, (value) => ({ get: () => (filtering ? 1 : value) })]];
         },
       },
@@ -2586,7 +2595,7 @@
       s.includes("defaultExpanded:") && s.includes(".code.length") && s.includes(".output.length");
     wrapComponent(
       "分析内容模块",
-      (s) => s.includes('"chatgpt.pythonExecution.status"') && isAnalysis(s),
+      isAnalysis,
       [
         isAnalysis,
         (fn) => (props) => {
@@ -2609,15 +2618,12 @@
       activeLabel: "自动批准工具",
       pages: ["chat"],
     });
+    const isApproval = (s) => s.includes("scopedApproveAction:") && s.includes("approveDisabled:");
     wrapComponent(
       "授权组件模块",
-      (s) =>
-        s.includes(".codex_mcp_elicitation?.kind") &&
-        s.includes("scopedApproveAction:") &&
-        s.includes("approveDisabled:") &&
-        s.includes("connectionRequired"),
+      isApproval,
       [
-        (s) => s.includes("scopedApproveAction:") && s.includes("approveDisabled:"),
+        isApproval,
         (fn) => (props) => {
           const enabled = approval.use();
           const item = native.useMemo(() => {
@@ -2727,7 +2733,7 @@
 
     const useMessageMetadata = (conversationId, targetId, messageIds, assistant) => {
       const enabled = messageInfo.use();
-      const mapping = native.useValue(enabled ? native.mapping : null, conversationId);
+      const mapping = native.useValue(enabled ? native.messages : null, conversationId)?.mapping;
       if (!enabled || !mapping) return [];
       const resolvedId =
         targetId ??
@@ -2837,17 +2843,16 @@
     });
     const usesEarly = (items) => items.early;
 
-    const earlyCopyText = (item, isImage) => {
-      if (!earlyActions.get() || !item || item.completed || isImage || !native.messageText) {
-        return "";
-      }
+    const earlyCopyText = (item) => {
+      if (!item || item.completed || !native.messageText) return "";
       const text = native.messageText(item);
       return text.trim() ? text : "";
     };
 
     const renderStandaloneEarlyRow = (context) => {
       if (!earlyActions.get() || !native.actionRow) return null;
-      if (!shared.messageInfo.get() && !earlyCopyText(context.assistantItem, false)) return null;
+      const copyText = earlyCopyText(context.assistantItem);
+      if (!shared.messageInfo.get() && !copyText) return null;
       return shared.assistantActionsCtx.provide(
         context,
         el(native.actionRow, {
@@ -2856,6 +2861,9 @@
           tooltipSide: "bottom",
           alwaysShowActions: true,
           sentAtMs: context.assistantItem?.sentAtMs,
+          copyText,
+          getCopyText: context.getCopyText,
+          getCopyHtml: context.getCopyHtml,
         }),
       );
     };
@@ -2897,9 +2905,10 @@
         const wrapped = (props) => {
           const earlyEnabled = earlyActions.use();
           const context = shared.assistantActionsCtx.use();
+          // 原站仅向文字操作栏传递 onCopyText，图片操作栏有独立的复制行为。
           const earlyText =
-            earlyEnabled && !props.canCopy
-              ? earlyCopyText(context?.assistantItem, props.isImage)
+            earlyEnabled && props.onCopyText && !props.copyText
+              ? earlyCopyText(context?.assistantItem)
               : "";
           const customCopy = shared.useAssistantCopy(context);
           const showInfo = shared.messageInfo.use() && context;
@@ -2921,7 +2930,6 @@
                 }
               : {}),
             alwaysShowActions: props.alwaysShowActions || earlyEnabled,
-            canCopy: props.canCopy || Boolean(earlyText),
             ...(customCopy
               ? {
                   copyText: props.copyText || earlyText,
@@ -3015,9 +3023,9 @@
     const branchHrefCtx = createLazyContext();
 
     const valueOf = (source, ref) => {
-      const [id, key] = imported(source, ref, "侧栏导航导入");
+      const [id, key, ...path] = imported(source, ref, "侧栏导航导入");
       let value = runtimeRequire(id)[key];
-      for (const part of ref.split(".").slice(2)) value = value?.[part];
+      for (const part of path) value = value?.[part];
       return value;
     };
 
@@ -3045,7 +3053,7 @@
           [...find("sites").matchAll(/\.get\(([\w$.]+)\)\)*\?([\w$.]+):"(\/[^"]+)"/g)],
           "站点浏览器地址",
         );
-        const automations = singleRef(find("automations"), /([\w$]+\.[\w$]+)\(\)/g, "自动化地址");
+        const automations = singleRef(find("automations"), /([\w$.]+)\(\)/g, "自动化地址");
         const formatLibrary = valueOf(source, format);
         const libraryLocation = valueOf(source, location);
         const spaceEnabled = valueOf(source, flag);
@@ -3059,8 +3067,27 @@
       { use: usesLinks, provides: ["sidebarPaths"] },
     );
 
+    read(
+      "侧栏导航目标",
+      (s) => s.includes("destinations:") && s.includes("browserHref:"),
+      (_, source) => {
+        native.destinationHref = (item) => {
+          const handler = item.onSelect?.toString();
+          if (!handler) return;
+          const call = handler.match(
+            /(?<![\w$.])[\w$]+\((?:"(\/[^"\\]*)"|([\w$]+\.[\w$.]+)|`\$\{([\w$.]+)\}([^`$]*)`)(?=\)|,\{state:)/,
+          );
+          if (!call) return;
+          if (call[1]) return call[1];
+          if (!source.includes(handler)) return;
+          const base = valueOf(source, call[2] ?? call[3]);
+          if (typeof base === "string" && base.startsWith("/")) return base + (call[4] ?? "");
+        };
+      },
+      { use: usesLinks, provides: ["destinationHref"] },
+    );
     const navigationTargets = (s) =>
-      s.includes("availableDestinations:") && s.includes("browserHref:");
+      s.includes("availableDestinations:") && s.includes(".SidebarNavigationDestinationsContext,");
     let sidebarContext;
     const withHref = (item) => {
       if (item.disabled || item.browserHref != null) return item;
@@ -3103,30 +3130,7 @@
           );
         },
       ],
-      {
-        use: usesLinks,
-        onExports(_, source) {
-          const aliases = new Set(
-            Array.from(source.matchAll(/(?<![\w$.])([\w$]+)\("\/[^"\\]*"[,)]/g), (m) =>
-              RegExp.escape(m[1]),
-            ),
-          );
-          if (!aliases.size) throw new Error("侧栏导航接口未找到");
-          const call = new RegExp(
-            `(?<![\\w$.])(?:${[...aliases].join("|")})` +
-              '\\((?:"(/[^"\\\\]*)"|([\\w$]+(?:\\.[\\w$]+)+)|`\\$\\{([\\w$.]+)\\}([^`$]*)`)(?=[,)])',
-          );
-          native.destinationHref = (item) => {
-            const handler = item.onSelect?.toString();
-            if (!handler || !source.includes(handler)) return;
-            const m = call.exec(handler);
-            if (!m) return;
-            if (m[1]) return m[1];
-            const base = valueOf(source, m[2] ?? m[3]);
-            if (typeof base === "string" && base.startsWith("/")) return base + (m[4] ?? "");
-          };
-        },
-      },
+      { use: usesLinks },
     );
 
     const useSidebarHref = (props) => {
@@ -3321,13 +3325,13 @@
       { use: usesLinks },
     );
 
+    const isBranchMenu = (s) =>
+      s.includes('id:"chatgptConversations.messageActions.more"') && s.includes("onBranch:");
     wrapComponent(
       "分支菜单模块",
-      (s) =>
-        s.includes('id:"chatgptConversations.messageActions.more"') &&
-        s.includes('id:"chatgptConversations.messageActions.branchInNewChat"'),
+      isBranchMenu,
       [
-        (s) => s.includes('id:"chatgptConversations.messageActions.more"'),
+        isBranchMenu,
         (fn) => (props) => {
           const enabled = newTab.use();
           const id = native.useValue(native.serverId, props.conversationId);
