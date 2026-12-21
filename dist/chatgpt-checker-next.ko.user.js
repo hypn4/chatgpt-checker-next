@@ -4,7 +4,7 @@
 // @homepage     https://github.com/hypn4/chatgpt-checker-next
 // @author       zetaloop, hypn4 (한국어 현지화)
 // @icon         data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+PHBhdGggZmlsbD0iIzJjM2U1MCIgZD0iTTMyIDJDMTUuNDMyIDIgMiAxNS40MzIgMiAzMnMxMy40MzIgMzAgMzAgMzAgMzAtMTMuNDMyIDMwLTMwUzQ4LjU2OCAyIDMyIDJ6bTAgNTRjLTEzLjIzMyAwLTI0LTEwLjc2Ny0yNC0yNFMxOC43NjcgOCAzMiA4czI0IDEwLjc2NyAyNCAyNFM0NS4yMzMgNTYgMzIgNTZ6Ii8+PHBhdGggZmlsbD0iIzNkYzJmZiIgZD0iTTMyIDEyYy0xMS4wNDYgMC0yMCA4Ljk1NC0yMCAyMHM4Ljk1NCAyMCAyMCAyMCAyMC04Ljk1NCAyMC0yMFM0My4wNDYgMTIgMzIgMTJ6bTAgMzZjLTguODM3IDAtMTYtNy4xNjMtMTYtMTZzNy4xNjMtMTYgMTYtMTYgMTYgNy4xNjMgMTYgMTZTNDAuODM3IDQ4IDMyIDQ4eiIvPjxwYXRoIGZpbGw9IiMwMGZmN2YiIGQ9Ik0zMiAyMGMtNi42MjcgMC0xMiA1LjM3My0xMiAxMnM1LjM3MyAxMiAxMiAxMiAxMi01LjM3MyAxMi0xMlMzOC42MjcgMjAgMzIgMjB6bTAgMjBjLTQuNDE4IDAtOC0zLjU4Mi04LThzMy41ODItOCA4LTggOCAzLjU4MiA4IDgtMy41ODIgOC04IDh6Ii8+PGNpcmNsZSBmaWxsPSIjZmZmIiBjeD0iMzIiIGN5PSIzMiIgcj0iNCIvPjwvc3ZnPg==
-// @version      6.2.0.0
+// @version      6.2.0.1
 // @description  ChatGPT와 Codex의 계정, 사용량 및 서비스 정보를 확인합니다.
 // @match        *://chatgpt.com/*
 // @grant        GM_addElement
@@ -552,15 +552,15 @@
   );
 
   read(
-    "会话消息状态",
+    "대화 메시지 상태",
     (s) => s.includes("current_node:") && s.includes("messages:") && s.includes(".messages()"),
     (exports, source) => {
-      const state = singleRef(source, /\(([\w$]+),[\w$]+\)\??\.messages\(\)/g, "会话消息状态");
+      const state = singleRef(source, /\(([\w$]+),[\w$]+\)\??\.messages\(\)/g, "대화 메시지 상태");
       native.messages = findExportBySymbol(
         exports,
         parseExports(source),
         state,
-        "会话消息状态导出",
+        "대화 메시지 상태 내보내기",
       );
     },
     {
@@ -2009,9 +2009,9 @@
         const button = singleRef(
           native.copyButton.toString(),
           /\(([\w$.]+),\{\.\.\.[\w$]+\[[\w$]+\]/g,
-          "复制按钮样式",
+          "복사 버튼 스타일",
         );
-        bindModuleRef("toolbarButton", imported(source, button, "复制按钮导入"));
+        bindModuleRef("toolbarButton", imported(source, button, "복사 버튼 가져오기"));
       },
       { use: usesCopy, provides: ["copyButton", "toolbarButton"] },
     );
@@ -2139,9 +2139,9 @@
           const ref = singleRef(
             source,
             /\(([\w$.]+),\{[^{}]*?"data-thread-summary-panel-toggle":/g,
-            "Dot 顶栏按钮",
+            "Dot 상단 바 버튼",
           );
-          bindModuleRef("dotControl", imported(source, ref, "Dot 顶栏按钮"));
+          bindModuleRef("dotControl", imported(source, ref, "Dot 상단 바 버튼"));
         },
       },
     );
@@ -2412,7 +2412,7 @@
     });
 
     registerEntry({
-      label: "输入长度订阅",
+      label: "입력 길이 구독",
       predicate: (s) => s.includes("maxTokens:") && s.includes(".view.state.doc.content.size"),
       use: (items) => pasteMode === "auto" && items.paste,
       imports(source) {
@@ -3068,7 +3068,7 @@
     );
 
     read(
-      "侧栏导航目标",
+      "사이드바 탐색 대상",
       (s) => s.includes("destinations:") && s.includes("browserHref:"),
       (_, source) => {
         native.destinationHref = (item) => {
